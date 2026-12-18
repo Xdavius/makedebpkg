@@ -1,0 +1,855 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! One native bootstrap per group; recipes execute only in its target root.
+
+use crate::{
+    build::Plan,
+    chroot::{Session, shell_quote},
+    config::Config,
+    output::Record,
+    packaging::GeneratedPackaging,
+};
+use rust_i18n::t;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Work {
+    architecture: String,
+    native_architecture: Option<String>,
+    suite: String,
+    lintian: bool,
+    cache_ttl_seconds: u64,
+    refresh: bool,
+    selected_packages: Vec<String>,
+    jobs: Vec<WorkJob>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkJob {
+    packaging: Option<GeneratedPackaging>,
+    dependencies: Vec<usize>,
+    recipe: crate::debscript::Recipe,
+    inputs: Vec<crate::sources::InputRecord>,
+    cargo: bool,
+    required_repositories: Vec<String>,
+}
+
+pub fn run(plan: &Plan, config: &Config, output: &Path) -> Result<Vec<PathBuf>, String> {
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    run_with_sources(plan, config, output, &executable, |job| {
+        crate::sources::GitSource::from_recipe(&job.recipe)
+    })
+}
+
+/// Explicit tool/source injection for integration tests. CLI recipes always use
+/// their declared HTTPS transport and the currently running engine executable.
+pub fn run_with_sources(
+    plan: &Plan,
+    config: &Config,
+    output: &Path,
+    executable: &Path,
+    source_for: impl Fn(&crate::build::Job) -> Result<crate::sources::GitSource, String>,
+) -> Result<Vec<PathBuf>, String> {
+    // Reject unsupported recipes across all groups before any download/bootstrap.
+    for jobs in plan.groups.values() {
+        if jobs.len() > 1000 {
+            return Err(t!("engine.too_many").into_owned());
+        }
+    }
+    let cancellation = crate::process::Cancellation::new()?;
+    let native_architecture = if plan.groups.values().flatten().any(|job| {
+        (job.recipe.from.as_deref() == Some("git") || job.recipe.is_pacscript())
+            && job
+                .recipe
+                .pkgname
+                .as_slice()
+                .iter()
+                .any(|name| job.recipe.coinstallable(name) == Some(true))
+    }) {
+        Some(crate::config::native_architecture()?)
+    } else {
+        None
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let staging = tempfile::Builder::new()
+        .prefix("makedebpkg-rs-")
+        .tempdir_in(
+            if plan
+                .groups
+                .values()
+                .flatten()
+                .any(|job| job.recipe.clean_build_on_disk)
+            {
+                PathBuf::from("/var/tmp")
+            } else {
+                std::env::temp_dir()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())?;
+    let cache_root = config
+        .cache_dir
+        .as_ref()
+        .ok_or_else(|| t!("config.cache_missing").into_owned())?;
+    let cache = crate::cache::Cache::new(cache_root.clone());
+    let policy = config.cache_policy()?;
+    let mut sessions = Vec::new();
+    let mut outputs = Vec::new();
+    for (group_index, (environment, jobs)) in plan.groups.iter().enumerate() {
+        let group = staging.path().join(format!("group-{group_index}"));
+        fs::create_dir(&group).map_err(|e| e.to_string())?;
+        let inputs = group.join("inputs");
+        fs::create_dir(&inputs).map_err(|e| e.to_string())?;
+        let mut work = Work {
+            architecture: environment.architecture.clone(),
+            native_architecture: native_architecture.clone(),
+            suite: environment.suite.clone(),
+            lintian: config.lintian,
+            cache_ttl_seconds: policy.ttl.as_secs(),
+            refresh: policy.force_refresh,
+            selected_packages: config.selected_packages.clone(),
+            jobs: Vec::new(),
+        };
+        for (index, job) in jobs.iter().enumerate() {
+            cancellation.check()?;
+            eprintln!("{}", t!("engine.preparing", path = job.path.display()));
+            let destination = inputs.join(index.to_string());
+            let mut recipe = job.recipe.clone();
+            for (paths, build) in [
+                (&job.recipe.extramakedepends, true),
+                (&job.recipe.extradepends, false),
+            ] {
+                for name in paths {
+                    let path = job
+                        .path
+                        .parent()
+                        .expect("recipe parent")
+                        .join(name)
+                        .canonicalize()
+                        .map_err(|e| e.to_string())?;
+                    if crate::debscript::Recipe::load(&path)
+                        .map_err(|e| e.to_string())?
+                        .kind
+                        .as_deref()
+                        == Some("repository")
+                    {
+                        continue;
+                    }
+                    let dependency = jobs
+                        .iter()
+                        .find(|candidate| candidate.path == path)
+                        .expect("validated dependency");
+                    if build {
+                        recipe
+                            .makedepends
+                            .extend(dependency.recipe.pkgname.as_slice().iter().cloned());
+                    } else if job.recipe.from.as_deref() == Some("git") || job.recipe.is_pacscript()
+                    {
+                        recipe
+                            .depends
+                            .extend(dependency.recipe.pkgname.as_slice().iter().cloned());
+                    }
+                }
+            }
+            #[cfg(feature = "pacstall")]
+            let pacscript_prepared = if recipe.is_pacscript() {
+                if crate::debscript::Recipe::load(&job.path)
+                    .map_err(|e| e.to_string())?
+                    .for_target(&environment.suite, &environment.architecture)?
+                    != job.recipe
+                {
+                    return Err(t!("engine.recipe_changed", path = job.path.display()).into_owned());
+                }
+                let (packaging, snapshots) = crate::build::pacscript::prepare(
+                    &job.path,
+                    &recipe,
+                    &destination,
+                    &environment.suite,
+                    &environment.architecture,
+                    &cache,
+                    &policy,
+                )?;
+                Some((packaging, snapshots))
+            } else {
+                None
+            };
+            #[cfg(not(feature = "pacstall"))]
+            let pacscript_prepared: Option<(
+                GeneratedPackaging,
+                Vec<crate::sources::InputRecord>,
+            )> = None;
+            let (packaging, snapshots, cargo) = if let Some((packaging, snapshots)) =
+                pacscript_prepared
+            {
+                (Some(packaging), snapshots, false)
+            } else if job.recipe.from.as_deref() == Some("git") {
+                let source = source_for(job)?;
+                let mut prepared =
+                    source.prepare_recipe(&job.path, &cache, &policy, &destination)?;
+                if prepared.recipe != job.recipe {
+                    return Err(t!("engine.recipe_changed", path = job.path.display()).into_owned());
+                }
+                prepared.recipe = recipe.clone();
+                let packaging = crate::packaging::generate(&prepared, &environment.suite)?;
+                let cargo = std::fs::read_to_string(packaging.directory.join("rules"))
+                    .map_err(|e| e.to_string())?
+                    .contains("cargo build --release --frozen");
+                (Some(packaging), prepared.inputs, cargo)
+            } else {
+                if crate::debscript::Recipe::load(&job.path).map_err(|e| e.to_string())?
+                    != job.recipe
+                {
+                    return Err(t!("engine.recipe_changed", path = job.path.display()).into_owned());
+                }
+                let snapshots = crate::sources::snapshot_recipe(&job.path, &recipe, &destination)?;
+                let packaging = if recipe.kind.as_deref() == Some("repository") {
+                    Some(crate::repository::prepare_with_inputs(
+                        &job.path,
+                        &recipe,
+                        &environment.suite,
+                        &destination,
+                        &snapshots,
+                    )?)
+                } else {
+                    None
+                };
+                (packaging, snapshots, false)
+            };
+            let dependencies = crate::build::local_dependencies(&job.path, &job.recipe)?
+                .iter()
+                .map(|path| {
+                    jobs.iter()
+                        .position(|candidate| candidate.path == *path)
+                        .filter(|position| *position < index)
+                        .ok_or_else(|| t!("engine.cycle", path = path.display()).into_owned())
+                })
+                .collect::<Result<_, _>>()?;
+            work.jobs.push(WorkJob {
+                packaging,
+                dependencies,
+                recipe,
+                inputs: snapshots,
+                cargo,
+                required_repositories: crate::build::repository_dependencies(
+                    &job.path,
+                    &job.recipe,
+                    true,
+                )?
+                .into_iter()
+                .map(|path| {
+                    let recipe =
+                        crate::debscript::Recipe::load(&path).map_err(|e| e.to_string())?;
+                    Ok(recipe.pkgname.as_slice()[0].clone())
+                })
+                .collect::<Result<_, String>>()?,
+            });
+        }
+        // Runtime repository packages travel with the build results so the
+        // client can include activation in the same reviewed APT transaction.
+        let mut runtime_repositories = std::collections::BTreeSet::new();
+        for job in jobs {
+            runtime_repositories.extend(crate::build::repository_dependencies(
+                &job.path,
+                &job.recipe,
+                true,
+            )?);
+        }
+        for path in runtime_repositories {
+            let recipe = crate::debscript::Recipe::load(&path).map_err(|e| e.to_string())?;
+            if work
+                .jobs
+                .iter()
+                .any(|job| job.recipe.pkgname.as_slice() == recipe.pkgname.as_slice())
+            {
+                continue;
+            }
+            let destination = inputs.join(work.jobs.len().to_string());
+            let packaging =
+                crate::repository::prepare(&path, &recipe, &environment.suite, &destination)?;
+            work.jobs.push(WorkJob {
+                packaging: Some(packaging),
+                dependencies: Vec::new(),
+                recipe,
+                inputs: Vec::new(),
+                cargo: false,
+                required_repositories: Vec::new(),
+            });
+        }
+        let manifest = inputs.join("work.json");
+        fs::write(
+            &manifest,
+            serde_json::to_vec(&work).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        fs::copy(executable, inputs.join("control")).map_err(|e| e.to_string())?;
+        let result = group.join("output");
+        fs::create_dir(&result).map_err(|e| e.to_string())?;
+        let mut session = Session::check(environment, jobs.len(), cache_root)?
+            .with_policy(config.cache_policy()?)
+            .on_disk(jobs.iter().any(|job| job.recipe.clean_build_on_disk));
+        let cargo_cache = session.cache_directory.join("cargo");
+        fs::create_dir_all(&cargo_cache).map_err(|e| e.to_string())?;
+        let sources_cache = session.cache_directory.join("sources");
+        fs::create_dir_all(&sources_cache).map_err(|e| e.to_string())?;
+        // Insert real work before archive extraction and suite arguments.
+        let position = session
+            .arguments
+            .iter()
+            .position(|argument| {
+                argument
+                    .to_string_lossy()
+                    .starts_with("--customize-hook=sync-out")
+            })
+            .expect("archive extraction hook");
+        let hooks = [
+            "--customize-hook=mkdir -p \"$1/sources-cache\"".to_string(),
+            format!(
+                "--customize-hook=sync-in {} /sources-cache/",
+                shell_quote(&sources_cache)?
+            ),
+            "--customize-hook=mkdir -p \"$1/build\" \"$1/output\" && chmod 700 \"$1/output\""
+                .to_string(),
+            format!("--customize-hook=sync-in {} /build/", shell_quote(&inputs)?),
+            "--customize-hook=mkdir -p \"$1/cargo-cache\"".to_string(),
+            format!(
+                "--customize-hook=sync-in {} /cargo-cache/",
+                shell_quote(&cargo_cache)?
+            ),
+            "--customize-hook=\"$1/build/control\" --session-worker \"$1\" \"$1/build/work.json\""
+                .to_string(),
+            format!(
+                "--customize-hook=sync-out /output/ {}",
+                shell_quote(&result)?
+            ),
+            format!(
+                "--customize-hook=sync-out /cargo-cache/ {}",
+                shell_quote(&cargo_cache)?
+            ),
+            format!(
+                "--customize-hook=sync-out /sources-cache/ {}",
+                shell_quote(&sources_cache)?
+            ),
+        ];
+        session
+            .arguments
+            .splice(position..position, hooks.into_iter().map(Into::into));
+        sessions.push(session);
+        outputs.push(result);
+    }
+    for (index, session) in sessions.iter().enumerate() {
+        cancellation.check()?;
+        eprintln!(
+            "{}",
+            t!("engine.building", index = index + 1, total = sessions.len())
+        );
+        session.run()?;
+    }
+    if !config.selected_packages.is_empty() {
+        let mut selected = Vec::new();
+        for group in outputs {
+            let records: Vec<Record> = serde_json::from_slice(
+                &fs::read(group.join("artifacts.json")).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            if !records.is_empty() {
+                selected.push(group);
+            }
+        }
+        if selected.is_empty() {
+            return Err(t!("engine.output_invalid").into_owned());
+        }
+        return crate::output::publish_checked(&selected, output, || cancellation.check());
+    }
+    crate::output::publish_checked(&outputs, output, || cancellation.check())
+}
+
+pub(crate) fn target(root: &Path, program: &str) -> Command {
+    let mut command = Command::new("chroot");
+    command
+        .arg(root)
+        .arg(program)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C.UTF-8")
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .stdout(Stdio::from(std::io::stderr()));
+    command
+}
+
+pub(crate) fn checked(command: &mut Command) -> Result<(), String> {
+    let status = command.status().map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(t!("engine.command", status = status).into_owned())
+    }
+}
+
+/// Internal mmdebstrap hook. The Rust executable remains outside the chroot,
+/// avoiding a dependency on the target architecture's ELF loader or libc.
+pub fn worker(root: &Path, manifest: &Path) -> Result<(), String> {
+    if !rustix::process::geteuid().is_root() {
+        return Err(t!("engine.worker_root").into_owned());
+    }
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    if root == Path::new("/") || !root.join("tmp/makedebpkg-rs-session-check").is_file() {
+        return Err(t!("engine.worker_root").into_owned());
+    }
+    let root = root.as_path();
+    let work: Work = serde_json::from_slice(&fs::read(manifest).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    checked(target(root, "/usr/bin/apt-get").args([
+        "-y",
+        "--no-install-recommends",
+        "install",
+        "build-essential",
+        "debhelper",
+        "git",
+        "passwd",
+        "curl",
+    ]))?;
+    if work.lintian {
+        checked(target(root, "/usr/bin/apt-get").args([
+            "-y",
+            "--no-install-recommends",
+            "install",
+            "lintian",
+        ]))?;
+    }
+    let mut built: Vec<Vec<PathBuf>> = Vec::new();
+    let mut records = Vec::new();
+    let mut runtime_dependencies = std::collections::BTreeMap::new();
+    for (index, job) in work.jobs.iter().enumerate() {
+        #[cfg(feature = "pacstall")]
+        if let Some(program) = &job.recipe.pacscript {
+            crate::pacscript_context::check_kernel(root, program)?;
+        }
+        let directory = format!("/build/{index}");
+        let uid = (50000 + index).to_string();
+        let name = format!("builder-{index}");
+        let dependencies: Vec<_> = job
+            .dependencies
+            .iter()
+            .map(|dependency| {
+                built
+                    .get(*dependency)
+                    .ok_or_else(|| t!("engine.output_invalid").into_owned())
+            })
+            .collect::<Result<_, _>>()?;
+        let packages: Vec<_> = dependencies.iter().flat_map(|paths| paths.iter()).collect();
+        if !packages.is_empty() {
+            checked(
+                target(root, "/usr/bin/apt-get")
+                    .args(["-y", "--no-install-recommends", "install"])
+                    .args(packages),
+            )?;
+        }
+        checked(target(root, "/usr/sbin/useradd").args([
+            "--no-create-home",
+            "--no-user-group",
+            "--gid",
+            "65534",
+            "--uid",
+            &uid,
+            "--home-dir",
+            &directory,
+            "--shell",
+            "/bin/sh",
+            &name,
+        ]))?;
+        checked(target(root, "/usr/bin/chown").args(["-R", &format!("{uid}:65534"), &directory]))?;
+        let mut prepared_packaging = None;
+        let packaging = if let Some(packaging) = &job.packaging {
+            packaging
+        } else {
+            let descriptor = crate::sources_debian::acquire_cached(
+                root,
+                &directory,
+                &job.recipe,
+                &job.inputs,
+                &crate::cache::CachePolicy {
+                    ttl: std::time::Duration::from_secs(work.cache_ttl_seconds),
+                    force_refresh: work.refresh,
+                },
+            )?;
+            checked(target(root, "/usr/bin/chown").args([
+                "-R",
+                &format!("{uid}:65534"),
+                &directory,
+            ]))?;
+            let descriptor = format!(
+                "/{}",
+                descriptor
+                    .strip_prefix(root)
+                    .map_err(|e| e.to_string())?
+                    .display()
+            );
+            checked(&mut unprivileged(
+                root,
+                &uid,
+                &directory,
+                "cd \"$1\" && dpkg-source --require-strong-checksums -x \"$2\" source",
+                &[&descriptor],
+            ))?;
+            for input in job.inputs.iter().filter(|input| input.field == "patches") {
+                crate::sources::verify_file_sha256(
+                    &root
+                        .join(directory.trim_start_matches('/'))
+                        .join(&input.snapshot),
+                    &input.sha256,
+                )?;
+                let patch = format!("{directory}/{}", input.snapshot.display());
+                checked(&mut unprivileged(
+                    root,
+                    &uid,
+                    &directory,
+                    "cd \"$1/source\" && exec patch --strip=1 --batch --forward --fuzz=0 --input=\"$2\"",
+                    &[&patch],
+                ))?;
+            }
+            let packaging = crate::sources_debian::adapt(
+                root,
+                &directory,
+                &job.recipe,
+                &job.inputs,
+                &work.suite,
+            )?;
+            // This local value lives until collection at the end of the job.
+            prepared_packaging.insert(packaging)
+        };
+        crate::metadata::require_repositories(
+            &root
+                .join(directory.trim_start_matches('/'))
+                .join("source/debian/control"),
+            &job.required_repositories,
+        )?;
+        checked(target(root, "/usr/bin/apt-get").args([
+            "-y",
+            "--no-install-recommends",
+            "build-dep",
+            &format!("{directory}/source"),
+        ]))?;
+        // A separate PID namespace kills all remaining descendants when its
+        // init exits, without touching another session using the same UID map.
+        #[cfg(feature = "pacstall")]
+        if job.recipe.pacscript.is_some() {
+            crate::pacscript_sources::acquire(
+                root,
+                &directory,
+                &uid,
+                &job.recipe,
+                &job.inputs,
+                &work.architecture,
+                &work.suite,
+                &crate::cache::CachePolicy {
+                    ttl: std::time::Duration::from_secs(work.cache_ttl_seconds),
+                    force_refresh: work.refresh,
+                },
+            )?;
+        }
+        if job.cargo {
+            merge_tree(
+                &root.join("cargo-cache/registry/cache"),
+                &root
+                    .join(directory.trim_start_matches('/'))
+                    .join(".cargo/registry/cache"),
+            )?;
+            checked(target(root, "/usr/bin/chown").args([
+                "-R",
+                &format!("{uid}:65534"),
+                &directory,
+            ]))?;
+            let manifest = format!(
+                "{directory}/source/{}/Cargo.toml",
+                job.recipe.sourcedir.as_deref().unwrap_or(".")
+            );
+            let fetched = checked(&mut unprivileged(
+                root,
+                &uid,
+                &directory,
+                "exec cargo fetch --locked --manifest-path \"$2\"",
+                &[&manifest],
+            ));
+            merge_tree(
+                &root
+                    .join(directory.trim_start_matches('/'))
+                    .join(".cargo/registry/cache"),
+                &root.join("cargo-cache/registry/cache"),
+            )?;
+            fetched?;
+        }
+        checked(target(root, "/usr/bin/chown").args(["-R", &format!("{uid}:65534"), &directory]))?;
+        let available = crate::parallelism::target_nproc(root)?;
+        let jobs = job.recipe.build_jobs(available)?;
+        eprintln!(
+            "{}",
+            t!(
+                "engine.parallelism",
+                name = job.recipe.pkgname.as_slice().join(", "),
+                jobs = jobs,
+                available = available
+            )
+        );
+        let mut build = unprivileged(
+            root,
+            &uid,
+            &directory,
+            "cd \"$1/source\" && exec dpkg-buildpackage -b -us -uc \"-j$2\"",
+            &[&jobs.to_string()],
+        );
+        build.env("DEB_BUILD_OPTIONS", format!("parallel={jobs}"));
+        build.env("CARGO_BUILD_JOBS", jobs.to_string());
+        build.env(
+            "MAKEDEBPKG_NATIVE_ARCH",
+            work.native_architecture
+                .as_deref()
+                .unwrap_or(&work.architecture),
+        );
+        let result = checked(&mut build);
+        result?;
+        if work.lintian {
+            checked(&mut unprivileged(
+                root,
+                &uid,
+                &directory,
+                "exec lintian --fail-on error \"$1/\"*.deb",
+                &[],
+            ))?;
+        }
+        let protected = root.join("output").join(format!("job-{index}"));
+        fs::create_dir(&protected).map_err(|e| e.to_string())?;
+        for entry in
+            fs::read_dir(root.join(directory.trim_start_matches('/'))).map_err(|e| e.to_string())?
+        {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "deb" || extension == "ddeb")
+            {
+                crate::output::snapshot(
+                    &path,
+                    &protected.join(path.file_name().expect("artifact name")),
+                )?;
+            }
+        }
+        let artifacts =
+            crate::build::debian::collect(&protected, packaging, &work.architecture, Some(root))?;
+        let mut local = Vec::new();
+        for (debug, paths) in [
+            (false, artifacts.packages),
+            (true, artifacts.debug_packages),
+        ] {
+            for path in paths {
+                if !debug && !work.selected_packages.is_empty() {
+                    let name = path
+                        .file_name()
+                        .and_then(|value| value.to_str())
+                        .and_then(|value| value.split('_').next())
+                        .ok_or_else(|| t!("engine.output_invalid").into_owned())?;
+                    runtime_dependencies
+                        .insert(name.to_string(), binary_dependencies(root, &path)?);
+                }
+                let file = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| t!("engine.output_invalid").into_owned())?
+                    .to_string();
+                let destination = root.join("output").join(&file);
+                if destination.symlink_metadata().is_ok() {
+                    return Err(t!("engine.output_conflict", name = file).into_owned());
+                }
+                fs::rename(&path, &destination).map_err(|e| e.to_string())?;
+                records.push(Record {
+                    file: file.clone(),
+                    sha256: crate::output::digest(&destination)?,
+                    debug,
+                });
+                if !debug {
+                    local.push(Path::new("/output").join(file));
+                }
+            }
+        }
+        // Native sources may also produce validated but unrequested binaries.
+        fs::remove_dir_all(&protected).map_err(|e| e.to_string())?;
+        built.push(local);
+    }
+    if !work.selected_packages.is_empty() {
+        retain_selected(&mut records, &runtime_dependencies, &work.selected_packages);
+    }
+    fs::write(
+        root.join("output/artifacts.json"),
+        serde_json::to_vec(&records).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn binary_dependencies(
+    root: &Path,
+    path: &Path,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let relative = Path::new("/").join(path.strip_prefix(root).map_err(|e| e.to_string())?);
+    let mut names = std::collections::BTreeSet::new();
+    for field in ["Depends", "Pre-Depends", "X-Debstall-Required-Repositories"] {
+        let output = target(root, "/usr/bin/dpkg-deb")
+            .arg("--field")
+            .arg(&relative)
+            .arg(field)
+            .stdout(Stdio::piped())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(t!("engine.output_invalid").into_owned());
+        }
+        let text = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
+        if field == "X-Debstall-Required-Repositories" {
+            names.extend(text.split_whitespace().map(String::from));
+        } else {
+            for value in text.split(',').filter(|value| !value.trim().is_empty()) {
+                let relation = crate::dependencies::Relation::parse("depends", value.trim())?;
+                names.extend(
+                    relation
+                        .alternatives
+                        .into_iter()
+                        .map(|dependency| dependency.name),
+                );
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn retain_selected(
+    records: &mut Vec<Record>,
+    dependencies: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    selected: &[String],
+) {
+    let mut names: std::collections::BTreeSet<_> = selected.iter().cloned().collect();
+    loop {
+        let before = names.len();
+        let extra: Vec<_> = names
+            .iter()
+            .filter_map(|name| dependencies.get(name))
+            .flatten()
+            .cloned()
+            .collect();
+        names.extend(extra);
+        if names.len() == before {
+            break;
+        }
+    }
+    records.retain(|record| {
+        let package = record.file.split('_').next().unwrap_or("");
+        let package = if record.debug {
+            package.strip_suffix("-dbgsym").unwrap_or(package)
+        } else {
+            package
+        };
+        names.contains(package)
+    });
+}
+
+fn merge_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    if !source.exists() {
+        return Ok(());
+    }
+    if !source
+        .symlink_metadata()
+        .map_err(|e| e.to_string())?
+        .is_dir()
+    {
+        return Err(t!("engine.output_invalid").into_owned());
+    }
+    fs::create_dir_all(destination).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let target = destination.join(entry.file_name());
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            merge_tree(&entry.path(), &target)?;
+        } else if entry.file_type().map_err(|e| e.to_string())?.is_file()
+            && entry.path().extension().is_some_and(|ext| ext == "crate")
+        {
+            if target.exists() {
+                if crate::output::digest(&entry.path())? != crate::output::digest(&target)? {
+                    return Err(t!("engine.output_invalid").into_owned());
+                }
+            } else {
+                crate::output::snapshot(&entry.path(), &target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn unprivileged(
+    root: &Path,
+    uid: &str,
+    directory: &str,
+    script: &str,
+    arguments: &[&str],
+) -> Command {
+    let mut command = Command::new("unshare");
+    command
+        .args(["--pid", "--fork", "--kill-child=KILL"])
+        .arg("chroot")
+        .args(["--userspec", &format!("{uid}:65534"), "--groups=65534"])
+        .arg(root)
+        .args(["/bin/sh", "-c", script, "build", directory])
+        .args(arguments)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("HOME", directory)
+        .env("LC_ALL", "C.UTF-8")
+        .stdout(Stdio::from(std::io::stderr()));
+    command
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn selected_outputs_keep_transitive_runtime_dependencies_and_matching_debug_only() {
+        let mut records: Vec<Record> = [
+            "app",
+            "app-dbgsym",
+            "library",
+            "library-dbgsym",
+            "repository-repo",
+            "build-tool",
+            "unused",
+            "unused-dbgsym",
+        ]
+        .into_iter()
+        .map(|name| Record {
+            file: format!("{name}_1_all.deb"),
+            sha256: "digest".into(),
+            debug: name.ends_with("-dbgsym"),
+        })
+        .collect();
+        let graph = [
+            ("app".into(), ["library".into()].into()),
+            (
+                "library".into(),
+                ["app".into(), "repository-repo".into()].into(),
+            ),
+        ]
+        .into();
+        retain_selected(&mut records, &graph, &["app".into()]);
+        assert_eq!(records.len(), 5);
+        assert!(
+            records
+                .iter()
+                .all(|record| !record.file.starts_with("unused")
+                    && !record.file.starts_with("build-tool"))
+        );
+    }
+}

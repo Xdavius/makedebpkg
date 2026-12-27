@@ -8,6 +8,22 @@ use crate::{
 use rust_i18n::t;
 use std::{collections::BTreeMap, fmt::Write, path::Path};
 
+// The generic Debian virtual package selects the default flavor on each
+// architecture. Alternate header metapackages satisfy the same dependency.
+pub(crate) const HEADER_METAPACKAGES: &[&str] = &[
+    "linux-headers-generic",
+    "linux-headers-cloud-amd64",
+    "linux-headers-cloud-arm64",
+    "linux-headers-rt-amd64",
+    "linux-headers-rt-arm64",
+    "linux-headers-rt-armmp",
+    "linux-headers-arm64-16k",
+    "linux-headers-armmp-lpae",
+    "linux-headers-powerpc64le-64k",
+    "linux-headers-rpi",
+    "linux-headers",
+];
+
 pub(crate) fn module_for<'a>(recipe: &'a Recipe, name: &'a str, single: bool) -> Option<&'a str> {
     let default = name.strip_suffix("-dkms").unwrap_or(name);
     match recipe.package.get(name) {

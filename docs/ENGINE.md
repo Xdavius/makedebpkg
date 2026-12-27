@@ -677,8 +677,23 @@ declared, `.pref` paths that these configuration packages intentionally install.
 All other errors still fail publication. These exceptions address the general
 [APT sources rule](https://lintian.debian.org/tags/package-installs-apt-sources.html)
 and [APT preferences rule](https://lintian.debian.org/tags/package-installs-apt-preferences.html).
-Custom binary headers are declared as `XB-X-Debstall-*` in source control so
-dpkg propagates them as `X-Debstall-*` in the resulting `.deb`.
+Makedebpkg declares its binary control fields as `XB-Makedebpkg-*` in
+`debian/control`. Dpkg removes `XB-` when it copies the fields into the
+binary package. See [Debian Policy on user-defined fields](https://www.debian.org/doc/debian-policy/ch-controlfields.html#user-defined-fields).
+
+- `Makedebpkg-Recipe` contains the recipe’s `pkgname` for every binary output.
+  All binaries produced by one recipe share this value. Debian’s `Package`
+  names the binary and `Source` names the Debian source package.
+- `Makedebpkg-Type` and `Makedebpkg-From` record the effective recipe
+  `type` and `from` after applying package overrides. Each field is present
+  when its value is declared. For example, a DKMS output can record `dkms`
+  and `git:branch:legacy-mcu1`, while a repackaged Debian artifact can record
+  `deb` and `apt`.
+- `Makedebpkg-Required-Repositories` lists the APT configuration packages
+  referenced by the recipe’s `extradepends`, separated by spaces. The engine
+  publishes their `.deb` files with the selected output. Installing a
+  configuration package activates its APT source. APT resolves package
+  dependencies using the standard `Depends` and `Pre-Depends` fields.
 
 ```sh
 cargo test --locked --test backends native_real_repository -- --ignored --nocapture

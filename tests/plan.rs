@@ -268,3 +268,65 @@ arch = ["arm64"]
         assert_eq!(recipe.pkgver.as_deref(), Some("latest"));
     }
 }
+
+#[test]
+fn independent_optional_outputs_require_a_package_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let driver = root.path().join("driver.debscript");
+    std::fs::write(
+        &driver,
+        r#"
+pkgname = "driver-dkms-git"
+source = "https://example.invalid/driver.git"
+from = "git:branch:main"
+type = "dkms"
+pkgver = "latest"
+packages = []
+package.optional = ["driver-main", "driver-legacy"]
+
+[package.driver-main]
+dkms_config = "dkms.conf"
+
+[package.driver-legacy]
+from = "git:branch:legacy"
+dkms_config = "dkms.conf"
+"#,
+    )
+    .unwrap();
+    let mut options = config();
+    let missing_selection = Plan::prepare(std::slice::from_ref(&driver), &options).unwrap_err();
+    for detail in [
+        "No action taken",
+        "driver-main",
+        "driver-legacy",
+        "--package",
+    ] {
+        assert!(missing_selection.contains(detail), "{missing_selection}");
+    }
+    for (name, branch) in [("driver-main", "main"), ("driver-legacy", "legacy")] {
+        options.selected_packages = vec![name.into()];
+        let plan = Plan::prepare(std::slice::from_ref(&driver), &options).unwrap();
+        let jobs = plan.groups.values().next().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].recipe.binary_names(), [name]);
+        assert_eq!(
+            jobs[0].recipe.from.as_deref(),
+            Some(format!("git:branch:{branch}").as_str())
+        );
+    }
+    options.selected_packages.clear();
+    let plan = Plan::prepare(&[driver.clone(), recipe("it87-dkms")], &options).unwrap();
+    assert_eq!(plan.groups.values().flatten().count(), 1);
+
+    let consumer = root.path().join("consumer.debscript");
+    std::fs::write(
+        &consumer,
+        "pkgname = 'consumer'\ntype = 'meta'\npkgver = '1'\nextradepends = ['driver.debscript:driver-legacy']\n",
+    )
+    .unwrap();
+    let plan = Plan::prepare(&[consumer], &options).unwrap();
+    let jobs = plan.groups.values().next().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].recipe.binary_names(), ["driver-legacy"]);
+    assert_eq!(jobs[1].recipe.binary_names(), ["consumer"]);
+}

@@ -496,7 +496,12 @@ a DKMS module. Set `dkms_name` and `dkms_sources` in that same package
 section. The latter paths and `dkms_config` are relative to the package's
 `sourcedir`, which defaults to the checkout root. An output without a DKMS
 configuration can install files, firmware or diagnostic tools through
-the standard package mappings. It does not acquire a DKMS dependency.
+the standard package mappings. For each package that carries a module, the
+engine adds `dkms` and an alternative dependency on the kernel header
+metapackages. APT can use an installed alternate flavor such as cloud or RT,
+or select the default via `linux-headers-generic`. The metapackage tracks
+updates for that flavor. DKMS needs the exact headers for each kernel it
+builds against.
 
 Variants sharing the same DKMS registration must declare mutual
 `conflicts` on their package sections. Use per-package `conflicts` for
@@ -773,11 +778,18 @@ dkms_config = "dkms.conf"
 conflicts = ["example-main-dkms"]
 ```
 
-This form uses explicitly listed primary outputs. Recipes sharing a single
-source build can keep using package sections for file mappings, metadata and
-optional outputs. Binary recipes using one named archive per output retain
-their shared preparation when only `source` is supplied. Independent builds
-do not combine with named archives, optional groups or repository recipes.
+Independent builds can declare primary outputs in `packages` and opt-in
+outputs in a flat `package.optional` list. Set `packages = []` when every
+output is opt-in. The planner schedules an independent optional output only
+when requested with `--package NAME` or selected by a local prerequisite
+reference such as `driver.debscript:NAME`. Select at least one package when
+building a recipe that only has optional outputs on its own.
+
+Recipes sharing a single source build can keep using package sections for file
+mappings, metadata and optional outputs. Binary recipes using one named archive
+per output retain their shared preparation when only `source` is supplied.
+Independent builds do not combine with named archives, optional groups or
+repository recipes.
 
 ## Dependencies and output selection
 
@@ -838,7 +850,7 @@ Groups supplement the default publication or an explicit `--package` selection.
 The recipe name is `pkgname`. The engine rejects unknown group names before
 acquisition and includes the members available on the build targets.
 
-The engine still builds and checks every selected recipe's outputs.
+A shared build still builds and checks its recipe's outputs together.
 It publishes the requested names plus built packages required by their actual
 `Depends`, `Pre-Depends` and repository metadata, transitively. When multiple
 alternatives are built, they are conservatively retained. External APT packages

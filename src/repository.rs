@@ -262,13 +262,12 @@ pub(crate) fn prepare_with_inputs(
     let payload = debian.join("payload");
     write_tree(path, recipe, suite, &payload)?;
     let mut control = format!(
-        "Source: {source}\nSection: admin\nPriority: optional\nMaintainer: {}\nBuild-Depends: debhelper-compat (= 13)\nRules-Requires-Root: no\n\nPackage: {name}\nArchitecture: all\nDepends: ${{misc:Depends}}\nXB-X-Debstall-Kind: repository\n",
+        "Source: {source}\nSection: admin\nPriority: optional\nMaintainer: {}\nBuild-Depends: debhelper-compat (= 13)\nRules-Requires-Root: no\n\nPackage: {name}\nArchitecture: all\nDepends: ${{misc:Depends}}\n",
         recipe
             .maintainer
             .first()
             .map_or("Debstall Builder <debstall@localhost>", String::as_str)
     );
-    control.push_str("XB-X-Debstall-Engine: makedebpkg-rs\n");
     let mut dependencies = vec!["${misc:Depends}".to_string(), "ca-certificates".into()];
     for relation in &recipe.depends {
         dependencies.push(crate::dependencies::Relation::parse("depends", relation)?.to_string());

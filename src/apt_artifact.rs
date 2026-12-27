@@ -232,7 +232,7 @@ impl Resolver {
             target_architecture
         };
         let url = index_url(&recipe.source, target_architecture)?;
-        let package = recipe.primary_packages()[0].clone();
+        let package = recipe.binary_names().remove(0);
         let identity = format!("apt-binary:{url}\0{package}\0{architecture}");
         let candidate = match self.candidates.entry(identity.clone()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),

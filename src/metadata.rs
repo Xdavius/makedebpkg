@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Data-only bridges for the existing Bash client and catalog index format.
+//! Recipe metadata for binary controls and catalog consumers.
 
 use crate::debscript::Recipe;
 use std::path::Path;
@@ -219,26 +219,92 @@ fn optional_group_entries(recipe: &Recipe) -> Vec<String> {
         .collect()
 }
 
-pub fn require_repositories(control: &Path, names: &[String]) -> Result<(), String> {
-    // XB- requests binary propagation; dpkg strips it, retaining X-Debstall-*.
-    if names.is_empty() {
-        return Ok(());
-    }
+pub fn write_binary_control(
+    control: &Path,
+    recipe: &Recipe,
+    from: Option<&str>,
+    repositories: &[String],
+) -> Result<(), String> {
+    // XB- requests that dpkg copy the field to the binary control without the prefix.
     let text = std::fs::read_to_string(control).map_err(|e| e.to_string())?;
-    let paragraphs: Vec<_> = text
-        .split("\n\n")
-        .filter(|paragraph| !paragraph.trim().is_empty())
-        .map(|paragraph| {
-            if paragraph.lines().any(|line| line.starts_with("Package: ")) {
-                format!(
-                    "{}\nXB-X-Debstall-Required-Repositories: {}",
-                    paragraph.trim_end(),
-                    names.join(" ")
-                )
-            } else {
-                paragraph.to_string()
+    let mut metadata = format!("XB-Makedebpkg-Recipe: {}", recipe.pkgname);
+    for (field, value) in [("Type", recipe.kind.as_deref()), ("From", from)] {
+        if let Some(value) = value {
+            if value.chars().any(char::is_control) {
+                return Err(rust_i18n::t!("packaging.control_value", field = field).into());
             }
-        })
-        .collect();
-    std::fs::write(control, paragraphs.join("\n\n") + "\n").map_err(|e| e.to_string())
+            metadata.push_str(&format!("\nXB-Makedebpkg-{field}: {value}"));
+        }
+    }
+    if !repositories.is_empty() {
+        metadata.push_str(&format!(
+            "\nXB-Makedebpkg-Required-Repositories: {}",
+            repositories.join(" ")
+        ));
+    }
+    let mut rewritten = Vec::new();
+    for paragraph in text.split("\n\n").filter(|block| !block.trim().is_empty()) {
+        let field_name = |line: &str| {
+            line.split_once(':')
+                .map(|(key, _)| key.to_ascii_lowercase())
+        };
+        if !paragraph
+            .lines()
+            .any(|line| field_name(line).as_deref() == Some("package"))
+        {
+            rewritten.push(paragraph.to_owned());
+            continue;
+        }
+        let mut lines = Vec::new();
+        let mut skip = false;
+        for line in paragraph.lines() {
+            if !line.starts_with([' ', '\t']) {
+                skip = matches!(
+                    field_name(line).as_deref(),
+                    Some(
+                        "xb-makedebpkg-recipe"
+                            | "xb-makedebpkg-type"
+                            | "xb-makedebpkg-from"
+                            | "xb-makedebpkg-required-repositories"
+                    )
+                );
+            }
+            if !skip {
+                lines.push(line);
+            }
+        }
+        lines.push(&metadata);
+        rewritten.push(lines.join("\n"));
+    }
+    std::fs::write(control, rewritten.join("\n\n") + "\n").map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recipe_metadata_labels_only_binary_stanzas_and_replaces_previous_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("control");
+        std::fs::write(
+            &control,
+            "Source: upstream\n\nPackage: app\nXB-Makedebpkg-Recipe: old-recipe\n\nPackage: app-data\nXB-Makedebpkg-Required-Repositories: old-repo\n continued\n",
+        )
+        .unwrap();
+        let recipe = Recipe::parse(
+            Path::new("app.debscript"),
+            "pkgname = 'app-latest'\ntype = 'deb'\nfrom = 'apt'\nsource = 'https://example.org/Packages'\npkgver = 'latest'\n",
+        )
+        .unwrap();
+        write_binary_control(&control, &recipe, Some("apt"), &["new-repo".into()]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&control).unwrap(),
+            "Source: upstream\n\nPackage: app\nXB-Makedebpkg-Recipe: app-latest\nXB-Makedebpkg-Type: deb\nXB-Makedebpkg-From: apt\nXB-Makedebpkg-Required-Repositories: new-repo\n\nPackage: app-data\nXB-Makedebpkg-Recipe: app-latest\nXB-Makedebpkg-Type: deb\nXB-Makedebpkg-From: apt\nXB-Makedebpkg-Required-Repositories: new-repo\n",
+        );
+        write_binary_control(&control, &recipe, None, &[]).unwrap();
+        let metadata = std::fs::read_to_string(control).unwrap();
+        assert!(!metadata.contains("Makedebpkg-From"));
+        assert!(!metadata.contains("Required-Repositories"));
+    }
 }

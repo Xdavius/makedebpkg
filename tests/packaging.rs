@@ -976,7 +976,8 @@ files = ["tool:/usr/bin/probe-tool"]
             .split("\n\n")
             .find(|fields| fields.starts_with(&format!("Package: {name}\n")))
             .unwrap();
-        assert!(stanza.contains("Depends: ${misc:Depends}, dkms"));
+        assert!(stanza.contains("Depends: ${misc:Depends}, dkms, linux-headers-generic"));
+        assert!(stanza.contains(" | linux-headers-cloud-amd64 | "));
         assert!(stanza.contains(&format!("Conflicts: {other}")));
         assert!(rules.contains(&format!("tar -C '{variant}'")));
         assert!(rules.contains(&format!("debian/{name}/usr/src/probe-1.0-makedebpkg1")));

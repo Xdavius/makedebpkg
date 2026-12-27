@@ -40,6 +40,7 @@ struct WorkJob {
     recipe: crate::debscript::Recipe,
     inputs: Vec<crate::sources::InputRecord>,
     cargo: bool,
+    recipe_from: Option<String>,
     required_repositories: Vec<String>,
 }
 
@@ -179,7 +180,7 @@ pub fn run_with_sources(
                         return Err(t!("engine.cycle", path = path.display()).into_owned());
                     }
                     let selection_recipe = match candidates.as_slice() {
-                        [(_, candidate)] => &candidate.recipe,
+                        [(_, candidate)] if !dependency_recipe.split_builds() => &candidate.recipe,
                         _ => &dependency_recipe,
                     };
                     let selection =
@@ -187,8 +188,15 @@ pub fn run_with_sources(
                     let mut matched = false;
                     for (dependency_index, candidate) in candidates {
                         if dependency_recipe.split_builds()
-                            && matches!(&selection, DependencySelection::Package(name)
-                                if !candidate.recipe.binary_names().contains(name))
+                            && match &selection {
+                                DependencySelection::Primary => {
+                                    candidate.recipe.requires_package_selection()
+                                }
+                                DependencySelection::Package(name) => {
+                                    !candidate.recipe.binary_names().contains(name)
+                                }
+                                DependencySelection::Group(_) => false,
+                            }
                         {
                             continue;
                         }
@@ -337,6 +345,7 @@ pub fn run_with_sources(
                 recipe,
                 inputs: snapshots,
                 cargo,
+                recipe_from: job.recipe.from.clone(),
                 required_repositories: crate::planner::repository_dependencies(
                     &job.path,
                     &job.recipe,
@@ -376,6 +385,7 @@ pub fn run_with_sources(
             work.jobs.push(WorkJob {
                 packaging: Some(packaging),
                 dependencies: Vec::new(),
+                recipe_from: recipe.from.clone(),
                 recipe,
                 inputs: Vec::new(),
                 cargo: false,
@@ -723,10 +733,12 @@ pub fn worker(root: &Path, manifest: &Path) -> Result<(), String> {
             // This local value lives until collection at the end of the job.
             prepared_packaging.insert(packaging)
         };
-        crate::metadata::require_repositories(
+        crate::metadata::write_binary_control(
             &root
                 .join(directory.trim_start_matches('/'))
                 .join("source/debian/control"),
+            &job.recipe,
+            job.recipe_from.as_deref(),
             &job.required_repositories,
         )?;
         crate::sources_debian::add_local_dependencies(
@@ -1006,7 +1018,7 @@ fn binary_dependencies(
 ) -> Result<std::collections::BTreeSet<String>, String> {
     let relative = Path::new("/").join(path.strip_prefix(root).map_err(|e| e.to_string())?);
     let mut names = std::collections::BTreeSet::new();
-    for field in ["Depends", "Pre-Depends", "X-Debstall-Required-Repositories"] {
+    let read_field = |field: &str| {
         let output = target(root, "/usr/bin/dpkg-deb")
             .arg("--field")
             .arg(&relative)
@@ -1017,21 +1029,22 @@ fn binary_dependencies(
         if !output.status.success() {
             return Err(t!("engine.output_invalid").into_owned());
         }
-        let text = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
-        if field == "X-Debstall-Required-Repositories" {
-            names.extend(text.split_whitespace().map(String::from));
-        } else {
-            for value in text.split(',').filter(|value| !value.trim().is_empty()) {
-                let relation = crate::dependencies::Relation::parse("depends", value.trim())?;
-                names.extend(
-                    relation
-                        .alternatives
-                        .into_iter()
-                        .map(|dependency| dependency.name),
-                );
-            }
+        String::from_utf8(output.stdout).map_err(|e| e.to_string())
+    };
+    for field in ["Depends", "Pre-Depends"] {
+        let text = read_field(field)?;
+        for value in text.split(',').filter(|value| !value.trim().is_empty()) {
+            let relation = crate::dependencies::Relation::parse("depends", value.trim())?;
+            names.extend(
+                relation
+                    .alternatives
+                    .into_iter()
+                    .map(|dependency| dependency.name),
+            );
         }
     }
+    let repositories = read_field("Makedebpkg-Required-Repositories")?;
+    names.extend(repositories.split_whitespace().map(String::from));
     Ok(names)
 }
 

@@ -493,8 +493,8 @@ fn native_real_repository_packages_pass_lintian_and_preserve_configuration() {
         checked(Command::new("dpkg-deb").arg("-e").arg(path).arg(&control));
         let metadata = fs::read_to_string(control.join("control")).unwrap();
         let name = fields(&metadata).unwrap()["Package"].clone();
-        assert!(metadata.contains("X-Debstall-Kind: repository"));
-        assert!(metadata.contains("X-Debstall-Engine: makedebpkg-rs"));
+        assert!(metadata.contains("Makedebpkg-Type: repository"));
+        assert!(metadata.contains(&format!("Makedebpkg-Recipe: {name}")));
         assert!(metadata.contains("debscript"));
         let sources =
             fs::read_to_string(extracted.join(format!("etc/apt/sources.list.d/{name}.sources")))
@@ -529,8 +529,10 @@ fn native_real_repository_packages_pass_lintian_and_preserve_configuration() {
         &root.path().join("bookworm"),
     )
     .unwrap();
-    makedebpkg::metadata::require_repositories(
+    makedebpkg::metadata::write_binary_control(
         &generated.directory.join("control"),
+        &recipe,
+        recipe.from.as_deref(),
         &["probe-repo".into()],
     )
     .unwrap();
@@ -550,7 +552,7 @@ fn native_real_repository_packages_pass_lintian_and_preserve_configuration() {
     let metadata = Command::new("dpkg-deb")
         .arg("--field")
         .arg(&archive)
-        .arg("X-Debstall-Required-Repositories")
+        .arg("Makedebpkg-Required-Repositories")
         .output()
         .unwrap();
     assert!(metadata.status.success());

@@ -74,6 +74,13 @@ pub(crate) fn resolve_dependency_selection(
     selector: Option<&str>,
 ) -> Result<DependencySelection, String> {
     let Some(selector) = selector else {
+        if recipe.requires_package_selection() {
+            return Err(t!(
+                "plan.dependency_selector_required",
+                recipe = &recipe.pkgname
+            )
+            .into());
+        }
         return Ok(DependencySelection::Primary);
     };
     if recipe.optional_groups.contains_key(selector) {
@@ -225,6 +232,26 @@ impl Plan {
                 }
             }
         }
+        let jobs = groups.values().flatten();
+        if config.selected_packages.is_empty()
+            && config.selected_optional_groups.is_empty()
+            && jobs
+                .clone()
+                .all(|job| job.recipe.requires_package_selection())
+        {
+            let names = jobs
+                .flat_map(|job| &job.recipe.optional_packages)
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(t!("plan.package_selection_required", names = names).into());
+        }
+        for jobs in groups.values_mut() {
+            retain_requested_jobs(jobs, config)?;
+        }
+        groups.retain(|_, jobs| !jobs.is_empty());
         for jobs in groups.values() {
             let present: BTreeSet<_> = jobs.iter().map(|job| job.path.clone()).collect();
             for job in jobs {
@@ -298,6 +325,7 @@ impl Plan {
                 )
             );
             for job in jobs {
+                let primary = job.recipe.primary_packages();
                 println!(
                     "  {} → {}",
                     job.path.display(),
@@ -307,11 +335,15 @@ impl Plan {
                             name = job.recipe.pkgname.as_str()
                         )
                         .into_owned()
+                    } else if primary.is_empty() {
+                        job.recipe.optional_packages.join(", ")
                     } else {
-                        job.recipe.primary_packages().join(", ")
+                        primary.join(", ")
                     }
                 );
-                if !job.recipe.optional_packages.is_empty() {
+                if !job.recipe.requires_package_selection()
+                    && !job.recipe.optional_packages.is_empty()
+                {
                     println!(
                         "    {}",
                         t!(
@@ -360,6 +392,52 @@ impl Plan {
         }
         println!("{}", t!("plan.not_executed"));
     }
+}
+
+fn retain_requested_jobs(jobs: &mut Vec<Job>, config: &Config) -> Result<(), String> {
+    if !jobs
+        .iter()
+        .any(|job| job.recipe.requires_package_selection())
+    {
+        return Ok(());
+    }
+    let selected: BTreeSet<_> = config.selected_packages.iter().cloned().collect();
+    let mut required = BTreeMap::<PathBuf, BTreeSet<String>>::new();
+    let mut retained = Vec::new();
+    // Prerequisites precede their consumers, so selectors propagate in reverse order.
+    for job in std::mem::take(jobs).into_iter().rev() {
+        if job.recipe.requires_package_selection()
+            && !job.recipe.optional_packages.iter().any(|name| {
+                selected.contains(name)
+                    || required
+                        .get(&job.path)
+                        .is_some_and(|names| names.contains(name))
+            })
+        {
+            continue;
+        }
+        for reference in job
+            .recipe
+            .extramakedepends
+            .iter()
+            .chain(&job.recipe.extradepends)
+        {
+            let (path, selector) = dependency_reference(reference)?;
+            if let Some(selector) = selector {
+                let path = job.path.parent().expect("recipe parent").join(path);
+                required
+                    .entry(
+                        path.canonicalize()
+                            .map_err(|error| format!("{}: {error}", path.display()))?,
+                    )
+                    .or_default()
+                    .insert(selector.strip_prefix("package=").unwrap_or(selector).into());
+            }
+        }
+        retained.push(job);
+    }
+    jobs.extend(retained.into_iter().rev());
+    Ok(())
 }
 
 pub fn local_dependencies(path: &Path, recipe: &Recipe) -> Result<Vec<PathBuf>, String> {

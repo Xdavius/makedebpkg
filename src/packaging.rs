@@ -320,6 +320,7 @@ fn generate_inner(
             && crate::backends::dkms::module_for(recipe, name, names.len() == 1).is_some()
         {
             depends.push("dkms".into());
+            depends.push(crate::backends::dkms::HEADER_METAPACKAGES.join(" | "));
         }
         if architecture == "any" && autodepends && !matches!(backend, "appimage" | "deb") {
             depends.push("${shlibs:Depends}".into());

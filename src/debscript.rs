@@ -405,6 +405,10 @@ impl Recipe {
         }
     }
 
+    pub(crate) fn requires_package_selection(&self) -> bool {
+        self.packages.as_ref().is_some_and(Vec::is_empty) && !self.optional_packages.is_empty()
+    }
+
     pub fn optional_names(&self) -> Vec<String> {
         let mut seen = std::collections::BTreeSet::new();
         self.optional_packages
@@ -468,10 +472,10 @@ impl Recipe {
         if !self.scoped_builds() {
             return crate::apt_artifact::build_recipes(self);
         }
-        let names = self.primary_packages();
+        let names = self.binary_names();
         if self.is_translated()
             || self.repository.is_some()
-            || !self.optional_names().is_empty()
+            || !self.optional_groups.is_empty()
             || !self.sources.is_empty()
             || !self.git_sources.is_empty()
             || self.package.keys().any(|name| !names.contains(name))
@@ -483,7 +487,13 @@ impl Recipe {
             .iter()
             .map(|name| {
                 let mut child = self.clone();
-                child.packages = Some(vec![name.clone()]);
+                if self.optional_packages.contains(name) {
+                    child.packages = Some(Vec::new());
+                    child.optional_packages = vec![name.clone()];
+                } else {
+                    child.packages = Some(vec![name.clone()]);
+                    child.optional_packages.clear();
+                }
                 let mut package = child.package.remove(name).unwrap_or_default();
                 child.package.clear();
 
@@ -828,7 +838,7 @@ impl Recipe {
             return Err(t!("recipe.optional_duplicate").into_owned());
         }
         let names = &self.binary_names();
-        if self.packages.as_ref().is_some_and(Vec::is_empty)
+        if (self.packages.as_ref().is_some_and(Vec::is_empty) && !self.requires_package_selection())
             || (!self.automatic_packages() && names.is_empty())
         {
             return Err(t!("recipe.package_required").into());

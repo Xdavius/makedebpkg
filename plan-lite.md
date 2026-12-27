@@ -13,23 +13,22 @@ décrit le contrat actuel et le [guide du moteur](docs/ENGINE.md) son fonctionne
 Le [plan du client Rust](https://github.com/Xdavius/debstall/blob/main/apps/debstall-rs/plan-lite.md)
 est conservé dans le fork.
 
-## Priorité 1 — Champs de contrôle X-Debstall
+## Champs de contrôle Makedebpkg
 
-- [ ] Auditer les champs `X-Debstall-*` avant de raccorder le client Rust.
-  Déterminer le rôle et les consommateurs de chaque champ, choisir la
-  nomenclature et décider des champs à conserver, migrer ou supprimer.
-- Le moteur émet `X-Debstall-Kind: repository` et
-  `X-Debstall-Engine: makedebpkg-rs` pour les paquets de configuration APT.
-  `X-Debstall-Required-Repositories` indique les paquets de configuration
-  nécessaires à la recette et à ses dépendances.
-- Vérifier les lecteurs historiques du client Bash pour `X-Debstall-Kind`,
-  `X-Debstall-Recipe`, `X-Debstall-Package`, `X-Debstall-Catalog`,
-  `X-Debstall-Recipe-Depends`, `X-Debstall-Masks` et
-  `X-Debstall-Selected-Packages`.
-- Vérifier le passage des champs `XB-X-Debstall-*` du contrôle source aux
-  paquets binaires, leur traitement lors du reconditionnement des `.deb`
-  et la compatibilité avec les paquets déjà installés. Le moteur produit
-  les champs et le client les lit pour ses transactions et son suivi.
+- `Makedebpkg-Recipe` reprend le `pkgname` de la recette pour toutes ses
+  sorties, y compris les paquets construits séparément.
+- `Makedebpkg-Type` et `Makedebpkg-From` reprennent les valeurs de `type`
+  et `from` après application des surcharges propres au paquet. Pour AIC
+  MCU1, les valeurs sont `dkms` et `git:branch:legacy-mcu1`. Chaque champ
+  est émis si la valeur correspondante est déclarée.
+- `Makedebpkg-Required-Repositories` est renseigné si `extradepends` pointe
+  vers une recette de type `repository`. Par exemple, avec
+  `extradepends = ["example-repo.debscript"]`, le moteur publie aussi le
+  `.deb` de configuration `example-repo` lorsqu’on sélectionne le paquet
+  qui en a besoin. L’activation du dépôt passe par l’installation de son
+  paquet de configuration.
+- Le [guide du moteur](docs/ENGINE.md) décrit le préfixe `XB-` utilisé dans
+  `debian/control` pendant la construction.
 
 ## Principes
 

@@ -204,8 +204,10 @@ fn merge_control(
         let value = relations.join(", ");
         set(&mut original, key, &value);
     }
+    // A previous packager's selector does not describe this acquisition.
+    original.retain(|(key, _)| !key.eq_ignore_ascii_case("Makedebpkg-From"));
     for (key, value) in binary {
-        if key.to_ascii_lowercase().starts_with("xb-x-debstall-") {
+        if key.to_ascii_lowercase().starts_with("xb-makedebpkg-") {
             set(&mut original, &key[3..], &value);
         }
     }
@@ -232,8 +234,8 @@ mod tests {
             discover_binaries: false,
             binary_architectures: Default::default(),
         };
-        let original = "Package: probe\nVersion: 1\nArchitecture: amd64\nMaintainer: Old Maintainer <old@example.org>\nDescription: Old description\n Extra line\nDepends: libc6,\n shared (>= 1)\nX-Unknown-Field: original\n  indented continuation\n";
-        let generated = "Source: probe\nMaintainer: New Maintainer <new@example.org>\nHomepage: https://example.org\n\nPackage: probe\nDepends: ${misc:Depends}, shared (>= 1), new-dependency\nDescription: New description\n New extra line\nXB-X-Debstall-Required-Repositories: repo\n";
+        let original = "Package: probe\nVersion: 1\nArchitecture: amd64\nMaintainer: Old Maintainer <old@example.org>\nDescription: Old description\n Extra line\nDepends: libc6,\n shared (>= 1)\nX-Unknown-Field: original\n  indented continuation\nMakedebpkg-Recipe: upstream-recipe\nMakedebpkg-From: url\n";
+        let generated = "Source: probe\nMaintainer: New Maintainer <new@example.org>\nHomepage: https://example.org\n\nPackage: probe\nDepends: ${misc:Depends}, shared (>= 1), new-dependency\nDescription: New description\n New extra line\nXB-Makedebpkg-Recipe: probe\nXB-Makedebpkg-Required-Repositories: repo\n";
         let merged = merge_control(original, generated, &recipe, &package).unwrap();
         for field in [
             "Version: 1+makedebpkg1\n",
@@ -243,10 +245,13 @@ mod tests {
             "Homepage: https://example.org\n",
             "Depends: libc6, shared (>= 1), new-dependency\n",
             "X-Unknown-Field: original\n  indented continuation\n",
-            "X-Debstall-Required-Repositories: repo\n",
+            "Makedebpkg-Recipe: probe\n",
+            "Makedebpkg-Required-Repositories: repo\n",
         ] {
             assert!(merged.contains(field), "{merged}");
         }
         assert!(!merged.contains("${misc:Depends}"));
+        assert!(!merged.contains("upstream-recipe"));
+        assert!(!merged.contains("Makedebpkg-From"));
     }
 }

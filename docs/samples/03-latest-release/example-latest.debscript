@@ -1,7 +1,7 @@
 pkgname = "example-latest"
+pkgver = "latest"
 source = "https://github.com/example/example-latest.git"
-from = "git"
-release = "latest"
+from = "git:release"
 target = "trixie"
 arch = ["any"]
 buildsystem = "auto"

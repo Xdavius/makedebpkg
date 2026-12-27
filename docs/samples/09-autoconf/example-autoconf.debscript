@@ -1,4 +1,5 @@
 pkgname = "example-autoconf"
+pkgver = "latest"
 source = "https://example.org/example-autoconf.git"
 from = "git"
 target = "trixie"

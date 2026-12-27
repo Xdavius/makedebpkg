@@ -1,4 +1,5 @@
 pkgname = "example-dkms"
+pkgver = "latest"
 source = "https://example.org/example-dkms.git"
 from = "git"
 target = "trixie"

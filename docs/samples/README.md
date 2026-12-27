@@ -25,28 +25,27 @@ See the [Debscript reference](../DEBSCRIPT.md) and [CLI guide](../CLI.md).
 
 A repository's HEAD is a floating source. The buildsystem is detected from
 its manifests when the engine prepares the checkout. The default revision is 1;
-without `pkgver`, a branch or HEAD build receives a version from its commit.
+with `pkgver = "latest"`, a branch or HEAD build receives a version from its commit.
 
 Open [01-git-head/example-tool.debscript](01-git-head/example-tool.debscript).
 
 ## 2. Track a development branch with Cargo
 
-The engine builds itself from a named branch, with a specific Cargo source directory
-with the core package selected. The branch floats,
-so the recipe omits a fixed version and expected digest. This sample focuses on
+The engine builds itself from the main branch of its standalone repository.
+The recipe uses `pkgver = "latest"` and lets the engine calculate the source digest. This sample focuses on
 Cargo packaging. The catalog recipe uses the Makefile to install both the
 executable and the complete documentation.
 
 Open [02-cargo-branch/makedebpkg.debscript](02-cargo-branch/makedebpkg.debscript).
 
-[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/feat/makedebpkg-rework/packages/makedebpkg/makedebpkg.debscript).
+[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/main/packages/makedebpkg/makedebpkg.debscript).
 
 ## 3. Track the latest published release
 
 A GitHub release page such as `https://github.com/owner/project/releases/latest`
-can be represented by its Git repository and `release = "latest"`. The engine
-resolves the published stable release tag, then generates the package version
-from that tag when `pkgver` is absent. This selector acquires the Git source.
+can be represented by its Git repository and `from = "git:release"`. With
+`pkgver = "latest"`, the engine derives the version from the published stable
+release tag. This selector acquires the Git source.
 
 Open [03-latest-release/example-latest.debscript](03-latest-release/example-latest.debscript).
 
@@ -56,7 +55,7 @@ A pinned tag uses the canonical Git SHA256 digest. The recipe supplies Backports
 
 Open [04-fixed-tag/xboxctl.debscript](04-fixed-tag/xboxctl.debscript).
 
-[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/feat/makedebpkg-rework/packages/xboxctl-latest/xboxctl-latest.debscript).
+[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/main/packages/xboxctl-latest/xboxctl-latest.debscript).
 
 ## 5. Fixed release with Meson and multiarch
 
@@ -64,11 +63,11 @@ This recipe builds amd64 and i386 with coinstallable libraries. Per-architecture
 
 Open [05-meson-multiarch/mangohud.debscript](05-meson-multiarch/mangohud.debscript).
 
-[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/feat/makedebpkg-rework/packages/mangohud-latest/mangohud-latest.debscript).
+[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/main/packages/mangohud-latest/mangohud-latest.debscript).
 
 ## 6. Pin an exact commit
 
-The `release` field also accepts a full Git commit. Calculate the expected
+Use `from = "git:commit:<id>"` and a fixed `pkgver`. Calculate the expected
 canonical digest with `makedebpkg --git-sha256 CHECKOUT COMMIT`. This example pins
 an actual earlier source commit of the engine.
 
@@ -106,11 +105,11 @@ DKMS packages contain the module sources. The recipe declares which files form t
 
 Open [10-dkms/it87-dkms.debscript](10-dkms/it87-dkms.debscript).
 
-[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/feat/makedebpkg-rework/packages/it87-dkms-git/it87-dkms-git.debscript).
+[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/main/packages/it87-dkms-git/it87-dkms-git.debscript).
 
 ## 11. DKMS with additional firmware and modprobe configuration
 
-A small illustrative DKMS template shows Git file mappings and a local modprobe configuration. The actual Xonedo firmware example is available in the [recipe catalog](https://github.com/Xdavius/debstall-recipes/tree/feat/makedebpkg-rework/packages/xonedo-dkms).
+A small illustrative DKMS template shows Git file mappings and a local modprobe configuration. The actual Xonedo firmware example is available in the [recipe catalog](https://github.com/Xdavius/debstall-recipes/tree/main/packages/xonedo-dkms-git).
 
 Open [11-dkms-extra-files/example-dkms.debscript](11-dkms-extra-files/example-dkms.debscript).
 
@@ -130,7 +129,7 @@ for suggested names based on Debian packaging practices.
 
 Open [13-mesa-local-dependencies/mesa.debscript](13-mesa-local-dependencies/mesa.debscript).
 
-[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/feat/makedebpkg-rework/packages/mesa/mesa.debscript).
+[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/main/packages/mesa/mesa.debscript).
 
 ## 14. Local Debian source descriptor (.dsc)
 
@@ -154,4 +153,4 @@ The package configures an APT repository and a key. The variant provides a diffe
 
 Open [16-repository-variants/nvidia-repo.debscript](16-repository-variants/nvidia-repo.debscript).
 
-[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/feat/makedebpkg-rework/packages/nvidia-repo/nvidia-repo.debscript).
+[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/main/packages/nvidia-repo/nvidia-repo.debscript).

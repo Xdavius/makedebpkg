@@ -145,7 +145,7 @@ pub(crate) fn fetch_https(url: &str) -> Result<Vec<u8>, String> {
         "--max-filesize",
         "4194304",
         "--user-agent",
-        "makedebpkg/0.1.0 (+https://github.com/Xdavius/debstall)",
+        "makedebpkg/0.1.0 (+https://github.com/Xdavius/makedebpkg)",
         "--",
         url,
     ]))?;
@@ -382,13 +382,14 @@ pub(crate) fn expand_relations(recipe: &mut Recipe, version: &str) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
-    #[ignore = "requires HTTPS, bsdtar and verified release archives under MAKEDEBPKG_RUST_TEST_ARCHIVES"]
+    #[ignore = "requires HTTPS, bsdtar, MAKEDEBPKG_RECIPES and verified release archives under MAKEDEBPKG_RUST_TEST_ARCHIVES"]
     fn live_rust_recipe_resolves_and_stages_both_architectures() {
-        let recipe_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../recipes/packages/rust-latest-bin/rust-latest-bin.debscript");
+        let recipes =
+            PathBuf::from(std::env::var_os("MAKEDEBPKG_RECIPES").expect("recipes repository"));
+        let recipe_path = recipes.join("packages/rust-latest-bin/rust-latest-bin.debscript");
         let parsed = Recipe::load(&recipe_path).unwrap();
         let archives =
             std::path::PathBuf::from(std::env::var_os("MAKEDEBPKG_RUST_TEST_ARCHIVES").unwrap());

@@ -1,18 +1,15 @@
 # Plan de développement de makedebpkg
 
-Moteur Rust autonome de construction de paquets Debian. Le travail se fait dans
-`client/apps/makedebpkg/` et dans le dépôt de recettes. Le client Bash et le futur
-wrapper Rust ont leur propre feuille de route.
+Moteur Rust autonome de construction de paquets Debian. Le moteur et son plugin
+Pacscript sont développés sur [makedebpkg](https://github.com/Xdavius/makedebpkg),
+branche `main`. Le [dépôt de recettes](https://github.com/Xdavius/debstall-recipes)
+utilise aussi `main`. Les clients restent dans le fork Debstall en veille.
 
-| Dépôt | Branche de travail |
-| --- | --- |
-| `Xdavius/debstall` (localement `client/`) | `makedebpkg-rs` |
-| `Xdavius/debstall-recipes` (localement `recipes/`) | `feat/makedebpkg-rework` |
-
-Le [modèle de recette](../../../recipes/sample.debscript) donne les champs et
-valeurs possibles. Le [guide Debscript](docs/DEBSCRIPT.md) décrit le contrat
-actuel, le [guide du moteur](docs/ENGINE.md) son fonctionnement et
-le [plan du client Rust](../debstall-rs/plan-lite.md) les travaux côté client.
+Le [modèle de recette](https://github.com/Xdavius/debstall-recipes/blob/main/sample.debscript)
+donne les champs et valeurs possibles. Le [guide Debscript](docs/DEBSCRIPT.md)
+décrit le contrat actuel et le [guide du moteur](docs/ENGINE.md) son fonctionnement.
+Le [plan du client Rust](https://github.com/Xdavius/debstall/blob/main/apps/debstall-rs/plan-lite.md)
+est conservé dans le fork.
 
 ## Priorité 1 — Champs de contrôle X-Debstall
 
@@ -158,7 +155,7 @@ les versions Debian reprises.
 
 - [ ] Fournir les métadonnées de recette et de résolution nécessaires à la CI
   du dépôt de recettes. Le schéma du catalogue et ses usages sont suivis dans
-  le [plan du client](../debstall-rs/plan-lite.md#1-catalogue-et-sélection).
+  le [plan du client](https://github.com/Xdavius/debstall/blob/main/apps/debstall-rs/plan-lite.md#1-catalogue-et-sélection).
 
 ## Autres travaux du moteur
 

@@ -1,4 +1,5 @@
 pkgname = "example-tool"
+pkgver = "latest"
 source = "https://example.org/example-tool.git"
 from = "git"
 target = "trixie"

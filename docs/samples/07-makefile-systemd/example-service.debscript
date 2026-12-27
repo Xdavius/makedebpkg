@@ -1,4 +1,5 @@
 pkgname = "example-service"
+pkgver = "latest"
 pkgdesc = "Example service with a local configuration"
 source = "https://example.org/example-service.git"
 from = "git"

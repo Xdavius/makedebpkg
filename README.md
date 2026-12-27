@@ -94,7 +94,7 @@ has no dependency on Tree-sitter. See [the translator protocol](docs/TRANSLATORS
 for third-party integrations.
 
 Run `make check` for the core and `make check-all` for the complete workspace.
-The [Debian build recipes](https://github.com/Xdavius/debstall-recipes/tree/main/packages)
+The [Debian build recipes](https://github.com/Xdavius/makedebpkg-recipes/tree/main/packages)
 for the engine and its Pacscript plugin track this repository’s main branch.
 
 ## Build recipes

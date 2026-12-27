@@ -1,6 +1,6 @@
 # Debscript maintainer guide
 
-[sample.debscript](https://github.com/Xdavius/debstall-recipes/blob/main/sample.debscript) lists the available fields
+[sample.debscript](https://github.com/Xdavius/makedebpkg-recipes/blob/main/sample.debscript) lists the available fields
 and possible values. It is a reference template, not an executable TOML recipe.
 This guide explains required fields, defaults and current backend limits.
 See [the samples](samples/README.md) for complete examples and source analysis cases.

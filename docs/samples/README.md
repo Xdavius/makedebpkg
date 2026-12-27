@@ -38,7 +38,7 @@ executable and the complete documentation.
 
 Open [02-cargo-branch/makedebpkg.debscript](02-cargo-branch/makedebpkg.debscript).
 
-[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/main/packages/makedebpkg/makedebpkg.debscript).
+[Upstream catalog recipe](https://github.com/Xdavius/makedebpkg-recipes/blob/main/packages/makedebpkg/makedebpkg.debscript).
 
 ## 3. Track the latest published release
 
@@ -55,7 +55,7 @@ A pinned tag uses the canonical Git SHA256 digest. The recipe supplies Backports
 
 Open [04-fixed-tag/xboxctl.debscript](04-fixed-tag/xboxctl.debscript).
 
-[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/main/packages/xboxctl-latest/xboxctl-latest.debscript).
+[Upstream catalog recipe](https://github.com/Xdavius/makedebpkg-recipes/blob/main/packages/xboxctl-latest/xboxctl-latest.debscript).
 
 ## 5. Fixed release with Meson and multiarch
 
@@ -63,7 +63,7 @@ This recipe builds amd64 and i386 with coinstallable libraries. Per-architecture
 
 Open [05-meson-multiarch/mangohud.debscript](05-meson-multiarch/mangohud.debscript).
 
-[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/main/packages/mangohud-latest/mangohud-latest.debscript).
+[Upstream catalog recipe](https://github.com/Xdavius/makedebpkg-recipes/blob/main/packages/mangohud-latest/mangohud-latest.debscript).
 
 ## 6. Pin an exact commit
 
@@ -105,11 +105,11 @@ DKMS packages contain the module sources. The recipe declares which files form t
 
 Open [10-dkms/it87-dkms.debscript](10-dkms/it87-dkms.debscript).
 
-[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/main/packages/it87-dkms-git/it87-dkms-git.debscript).
+[Upstream catalog recipe](https://github.com/Xdavius/makedebpkg-recipes/blob/main/packages/it87-dkms-git/it87-dkms-git.debscript).
 
 ## 11. DKMS with additional firmware and modprobe configuration
 
-A small illustrative DKMS template shows Git file mappings and a local modprobe configuration. The actual Xonedo firmware example is available in the [recipe catalog](https://github.com/Xdavius/debstall-recipes/tree/main/packages/xonedo-dkms-git).
+A small illustrative DKMS template shows Git file mappings and a local modprobe configuration. The actual Xonedo firmware example is available in the [recipe catalog](https://github.com/Xdavius/makedebpkg-recipes/tree/main/packages/xonedo-dkms-git).
 
 Open [11-dkms-extra-files/example-dkms.debscript](11-dkms-extra-files/example-dkms.debscript).
 
@@ -129,7 +129,7 @@ for suggested names based on Debian packaging practices.
 
 Open [13-mesa-local-dependencies/mesa.debscript](13-mesa-local-dependencies/mesa.debscript).
 
-[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/main/packages/mesa/mesa.debscript).
+[Upstream catalog recipe](https://github.com/Xdavius/makedebpkg-recipes/blob/main/packages/mesa/mesa.debscript).
 
 ## 14. Local Debian source descriptor (.dsc)
 
@@ -153,4 +153,4 @@ The package configures an APT repository and a key. The variant provides a diffe
 
 Open [16-repository-variants/nvidia-repo.debscript](16-repository-variants/nvidia-repo.debscript).
 
-[Upstream catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/main/packages/nvidia-repo/nvidia-repo.debscript).
+[Upstream catalog recipe](https://github.com/Xdavius/makedebpkg-recipes/blob/main/packages/nvidia-repo/nvidia-repo.debscript).

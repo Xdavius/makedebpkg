@@ -30,7 +30,7 @@ as placeholders for the maintainer to complete.
 
 The GOverlay 2.0 AppImage is a release asset. Its URL, name, architecture and
 checksum give a starting point for a declarative AppImage recipe. The active
-[GOverlay catalog recipe](https://github.com/Xdavius/debstall-recipes/blob/main/packages/goverlay-latest-deb/goverlay-latest-deb.debscript)
+[GOverlay catalog recipe](https://github.com/Xdavius/makedebpkg-recipes/blob/main/packages/goverlay-latest-deb/goverlay-latest-deb.debscript)
 now follows the upstream Debian release assets.
 
 [AppImage template](samples/future/appimage.debscript.in).

@@ -186,7 +186,7 @@ pub fn run_with_sources(
                         crate::planner::resolve_dependency_selection(selection_recipe, selector)?;
                     let mut matched = false;
                     for (dependency_index, candidate) in candidates {
-                        if crate::apt_artifact::grouped(&dependency_recipe)
+                        if dependency_recipe.split_builds()
                             && matches!(&selection, DependencySelection::Package(name)
                                 if !candidate.recipe.binary_names().contains(name))
                         {
@@ -235,8 +235,14 @@ pub fn run_with_sources(
                 (Some(packaging), snapshots, false)
             } else if job.recipe.git_source() && !job.recipe.artifact_type() {
                 let source = source_for(job)?;
-                let mut prepared =
-                    source.prepare_recipe(&job.path, &cache, &policy, &destination)?;
+                let mut prepared = source.prepare_recipe_for(
+                    &job.path,
+                    &cache,
+                    &policy,
+                    &destination,
+                    &job.recipe,
+                    (&environment.suite, &environment.architecture),
+                )?;
                 if prepared.recipe != job.recipe {
                     return Err(t!("engine.recipe_changed", path = job.path.display()).into_owned());
                 }
@@ -249,8 +255,8 @@ pub fn run_with_sources(
             } else {
                 let current = crate::debscript::Recipe::load(&job.path)
                     .map_err(|e| e.to_string())?
-                    .for_target(&environment.suite, &environment.architecture)?;
-                if !crate::apt_artifact::build_recipes(&current)?.contains(&job.recipe) {
+                    .jobs_for_target(&environment.suite, &environment.architecture)?;
+                if !current.contains(&job.recipe) {
                     return Err(t!("engine.recipe_changed", path = job.path.display()).into_owned());
                 }
                 let snapshots = crate::sources::snapshot_recipe(&job.path, &recipe, &destination)?;

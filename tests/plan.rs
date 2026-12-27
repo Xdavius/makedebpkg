@@ -216,3 +216,55 @@ fn recipe_target_takes_precedence_over_configuration_defaults() {
     let plan = Plan::prepare(&[recipe("it87-dkms")], &options).unwrap();
     assert_eq!(plan.groups.keys().next().unwrap().suite, "bookworm");
 }
+
+#[test]
+fn package_overrides_can_mix_backends_and_select_their_own_architecture() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("mixed.debscript");
+    std::fs::write(
+        &path,
+        r#"
+pkgname = "mixed"
+source = "https://example.invalid/installer_latest.deb"
+from = "url"
+type = "deb"
+pkgver = "latest"
+arch = ["amd64"]
+packages = ["mixed-amd", "mixed-arm"]
+
+[package.mixed-arm]
+source = "https://example.invalid/mixed_arm64.AppImage"
+type = "appimage"
+arch = ["arm64"]
+"#,
+    )
+    .unwrap();
+    let config = Config {
+        suite: Some("trixie".into()),
+        architectures: vec!["amd64".into(), "arm64".into()],
+        ..Config::default()
+    };
+    let plan = Plan::prepare(&[path], &config).unwrap();
+    assert_eq!(plan.groups.len(), 2);
+    for (environment, jobs) in plan.groups {
+        assert_eq!(jobs.len(), 1);
+        let recipe = &jobs[0].recipe;
+        let (name, kind, source) = if environment.architecture == "amd64" {
+            (
+                "mixed-amd",
+                "deb",
+                "https://example.invalid/installer_latest.deb",
+            )
+        } else {
+            (
+                "mixed-arm",
+                "appimage",
+                "https://example.invalid/mixed_arm64.AppImage",
+            )
+        };
+        assert_eq!(recipe.binary_names(), [name]);
+        assert_eq!(recipe.kind.as_deref(), Some(kind));
+        assert_eq!(recipe.source, source);
+        assert_eq!(recipe.pkgver.as_deref(), Some("latest"));
+    }
+}

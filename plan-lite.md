@@ -161,6 +161,14 @@ les versions Debian reprises.
 
 ## Autres travaux du moteur
 
+- [x] Produire plusieurs paquets avec une même recette DKMS, à partir
+  d’une seule arborescence Git. Configurer les modules, fichiers et conflits
+  par sortie.
+- [x] Autoriser les surcharges de construction dans les paquets d’une recette.
+  AIC8800D80 hérite de la source, du type et de la politique de version,
+  puis surcharge la branche du paquet MCU1. Chaque paquet suit sa version.
+  Brave hérite de l’index APT stable pour le navigateur stable et le keyring.
+
 - [ ] Compiler depuis des archives sources et réutiliser un dossier `debian/`
   amont dans un dépôt Git. Préserver les règles et scripts Debian, puis appliquer
   les adaptations du moteur. Utiliser Lutris comme cas Meson et Python.

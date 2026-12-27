@@ -906,3 +906,84 @@ fn dkms_module_paths_and_versions_exclude_package_epoch() {
     assert!(rules.contains("dh_dkms -V '1.2-makedebpkg1'"));
     assert!(!rules.contains("4:1.2"));
 }
+
+#[test]
+fn split_dkms_outputs_keep_module_configs_and_conflicts_with_their_packages() {
+    use makedebpkg::debscript::Recipe;
+    use std::{fs, path::Path};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut prepared = prepared(directory.path(), "pkgname = 'probe'\npkgver = '1.0'", false);
+    let text = r#"
+pkgname = "probe"
+from = "git"
+source = "https://example.invalid/project"
+type = "dkms"
+pkgver = "1.0"
+packages = ["probe-main-dkms", "probe-legacy-dkms"]
+package.optional.tools = ["probe-tools"]
+
+[package.probe-main-dkms]
+sourcedir = "main"
+dkms_name = "probe"
+dkms_config = "dkms.conf"
+dkms_sources = ["source.c"]
+conflicts = ["probe-legacy-dkms"]
+
+[package.probe-legacy-dkms]
+sourcedir = "legacy"
+dkms_name = "probe"
+dkms_config = "dkms.conf"
+conflicts = ["probe-main-dkms"]
+
+[package.probe-tools]
+files = ["tool:/usr/bin/probe-tool"]
+"#;
+    let path = Path::new("probe.debscript");
+    assert!(
+        Recipe::parse(
+            path,
+            &text.replace("conflicts = [\"probe-legacy-dkms\"]", "")
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("probe-legacy-dkms")
+    );
+    prepared.recipe = Recipe::parse(path, text).unwrap();
+    let root = &prepared.source.directory;
+    for variant in ["main", "legacy"] {
+        fs::create_dir(root.join(variant)).unwrap();
+        fs::write(
+            root.join(variant).join("dkms.conf"),
+            format!("PACKAGE_NAME=upstream\nBUILT_MODULE_NAME[0]={variant}\n"),
+        )
+        .unwrap();
+        fs::write(root.join(variant).join("source.c"), variant).unwrap();
+    }
+    fs::write(root.join("tool"), "probe").unwrap();
+
+    let generated = makedebpkg::packaging::generate(&prepared, "trixie").unwrap();
+    let control = fs::read_to_string(generated.directory.join("control")).unwrap();
+    let rules = fs::read_to_string(generated.directory.join("rules")).unwrap();
+    for (name, variant, other) in [
+        ("probe-main-dkms", "main", "probe-legacy-dkms"),
+        ("probe-legacy-dkms", "legacy", "probe-main-dkms"),
+    ] {
+        let config = fs::read_to_string(generated.directory.join(format!("{name}.dkms"))).unwrap();
+        assert!(config.contains("PACKAGE_NAME=\"probe\""));
+        assert!(config.contains(&format!("BUILT_MODULE_NAME[0]={variant}")));
+        let stanza = control
+            .split("\n\n")
+            .find(|fields| fields.starts_with(&format!("Package: {name}\n")))
+            .unwrap();
+        assert!(stanza.contains("Depends: ${misc:Depends}, dkms"));
+        assert!(stanza.contains(&format!("Conflicts: {other}")));
+        assert!(rules.contains(&format!("tar -C '{variant}'")));
+        assert!(rules.contains(&format!("debian/{name}/usr/src/probe-1.0-makedebpkg1")));
+    }
+    assert!(
+        control.contains("Package: probe-tools\nArchitecture: all\nDepends: ${misc:Depends}\n")
+    );
+    assert!(!generated.directory.join("probe-tools.dkms").exists());
+    assert!(rules.contains("debian/probe-tools/usr/bin/probe-tool"));
+}

@@ -98,7 +98,7 @@ fn generate_inner(
     if matches!(backend, "makefile" | "cargo") && !recipe.overrides.configure.is_empty() {
         return Err(t!("recipe.no_configure", backend = backend).into_owned());
     }
-    if matches!(backend, "cargo" | "dkms") && names.len() != 1 {
+    if backend == "cargo" && names.len() != 1 {
         return Err(t!("backend.single").into_owned());
     }
     if matches!(backend, "cargo" | "dkms")
@@ -154,6 +154,9 @@ fn generate_inner(
         .fixed_pkgver()
         .map(String::from)
         .or_else(|| {
+            if !prepared.git_sources.is_empty() {
+                return None;
+            }
             prepared
                 .source
                 .reference
@@ -162,7 +165,17 @@ fn generate_inner(
                 .filter(|version| crate::dependencies::valid_version(version))
                 .map(String::from)
         })
-        .unwrap_or_else(|| format!("0~git{timestamp}.{}", &commit[..12]));
+        .unwrap_or_else(|| {
+            let mut version = format!("0~git{timestamp}");
+            for source in prepared.git_sources.values() {
+                write!(version, ".{}", source.timestamp).unwrap();
+            }
+            write!(version, ".{}", &commit[..12]).unwrap();
+            for source in prepared.git_sources.values() {
+                write!(version, ".{}", &source.commit[..12]).unwrap();
+            }
+            version
+        });
     let version = recipe.generated_version(&upstream);
     let base = recipe.pkgname.as_str();
     let maintainer = recipe
@@ -303,7 +316,9 @@ fn generate_inner(
             return Err(t!("packaging.description").into_owned());
         }
         let mut depends = vec!["${misc:Depends}".to_string()];
-        if backend == "dkms" {
+        if backend == "dkms"
+            && crate::backends::dkms::module_for(recipe, name, names.len() == 1).is_some()
+        {
             depends.push("dkms".into());
         }
         if architecture == "any" && autodepends && !matches!(backend, "appimage" | "deb") {
@@ -357,13 +372,16 @@ fn generate_inner(
             let values = metadata
                 .and_then(|metadata| metadata.relations.get(field))
                 .unwrap_or(values);
+            let package_values = package
+                .filter(|_| field == "Conflicts")
+                .into_iter()
+                .flat_map(|package| &package.conflicts);
+            let values = values
+                .iter()
+                .chain(package_values)
+                .map(|value| Relation::parse(&field.to_lowercase(), value).map(|r| r.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
             if !values.is_empty() {
-                let values = values
-                    .iter()
-                    .map(|value| {
-                        Relation::parse(&field.to_lowercase(), value).map(|r| r.to_string())
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
                 writeln!(control, "{field}: {}", values.join(", ")).unwrap();
             }
         }
@@ -388,7 +406,16 @@ fn generate_inner(
     } else if recipe.artifact_type() {
         format!("Package {} from a debscript recipe.", recipe.source)
     } else {
-        format!("Build Git commit {commit} from a debscript recipe.")
+        let mut change = format!("Build Git commit {commit} from a debscript recipe.");
+        for (name, source) in &prepared.git_sources {
+            write!(
+                change,
+                "\n  * Additional Git source {name}: {}.",
+                source.commit
+            )
+            .unwrap();
+        }
+        change
     };
     std::fs::write(debian.join("changelog"), format!("{base} ({version}) {suite}; urgency=medium\n\n  * {change}\n\n -- {maintainer}  {date}\n")).map_err(|e| e.to_string())?;
     let mut rules = match backend {

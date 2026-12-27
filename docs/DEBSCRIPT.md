@@ -486,9 +486,60 @@ Git recipes may set `buildsystem` to:
   require an explicit choice. Autoconf inputs and its generated Makefile form one
   system; independent CMake/Meson/Cargo/Makefile manifests remain potentially ambiguous.
 
-`type = "dkms"` selects source packaging for DKMS, rather than a buildsystem.
-It requires suitable module configuration and currently produces one `all`
-package without compiling a kernel module during package creation.
+`type = "dkms"` selects source packaging for DKMS. It produces `all` packages
+without compiling kernel modules during package creation. A single-output
+recipe can still place `dkms_name`, `dkms_config` and `dkms_sources` at the
+top level.
+
+For split DKMS recipes, declare `dkms_config` on each output that carries
+a DKMS module. Set `dkms_name` and `dkms_sources` in that same package
+section. The latter paths and `dkms_config` are relative to the package's
+`sourcedir`, which defaults to the checkout root. An output without a DKMS
+configuration can install files, firmware or diagnostic tools through
+the standard package mappings. It does not acquire a DKMS dependency.
+
+Variants sharing the same DKMS registration must declare mutual
+`conflicts` on their package sections. Use per-package `conflicts` for
+variants that install overlapping modules or firmware.
+
+```toml
+packages = ["example-main-dkms", "example-legacy-dkms"]
+
+[package.example-main-dkms]
+sourcedir = "main"
+dkms_config = "dkms.conf"
+dkms_name = "example"
+conflicts = ["example-legacy-dkms"]
+
+[package.example-legacy-dkms]
+sourcedir = "legacy"
+dkms_config = "dkms.conf"
+dkms_name = "example"
+conflicts = ["example-main-dkms"]
+```
+
+Both `sourcedir` paths can refer to directories in the primary checkout.
+To use another branch of the same Git repository, acquire it under a named
+`git_sources` section and point the relevant output to that checkout.
+
+```toml
+[git_sources.legacy]
+from = "git:branch:legacy"
+
+[package.example-legacy-dkms]
+sourcedir = "git-sources/legacy"
+dkms_config = "dkms.conf"
+dkms_name = "example"
+conflicts = ["example-main-dkms"]
+```
+
+An additional source accepts `git:branch:<name>` or `git:commit:<id>`. A pinned
+commit requires `sha256`. A named branch can omit the expected checksum. The
+engine records the resolved commit and SHA-256 for each checkout and applies
+recipe patches to the primary checkout. With `pkgver = "latest"`, the generated
+version includes the timestamps and commit IDs of the primary source and all
+additional sources. With `files` or `folders`, use paths relative to the primary
+checkout, including the `git-sources/<name>/` prefix for additional checkouts.
 
 The engine declares backend tools in `Build-Depends`: make and debhelper,
 CMake for CMake, Meson/Ninja/pkgconf for Meson, Autoconf/Automake/libtool/dh-autoreconf for Autoconf, or the Cargo
@@ -695,6 +746,38 @@ They supplement the backend's staged installation. Local files are snapshotted
 and verified before packaging, including the executable bit. Replacing the
 original file after preparation does not change the snapshot. Native Debian source
 packages retain their upstream file-installation rules.
+
+## Override build fields per package
+
+For a recipe with independent outputs, `[package.NAME]` can override the
+common `source`, `from`, `type`, `pkgver`, `buildsystem`, `sha256` and
+`arch`. Omitted values inherit the common settings. An overridden source
+or Git selector uses its own checksum. Each output resolves its own source
+and version, using the ordinary backend for its effective type.
+
+```toml
+pkgname = "example-dkms"
+source = "https://example.org/driver.git"
+from = "git:branch:main"
+type = "dkms"
+pkgver = "latest"
+packages = ["example-main-dkms", "example-legacy-dkms"]
+
+[package.example-main-dkms]
+dkms_config = "dkms.conf"
+conflicts = ["example-legacy-dkms"]
+
+[package.example-legacy-dkms]
+from = "git:branch:legacy"
+dkms_config = "dkms.conf"
+conflicts = ["example-main-dkms"]
+```
+
+This form uses explicitly listed primary outputs. Recipes sharing a single
+source build can keep using package sections for file mappings, metadata and
+optional outputs. Binary recipes using one named archive per output retain
+their shared preparation when only `source` is supplied. Independent builds
+do not combine with named archives, optional groups or repository recipes.
 
 ## Dependencies and output selection
 

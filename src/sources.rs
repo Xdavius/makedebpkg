@@ -659,6 +659,7 @@ pub struct PreparedRecipe {
     pub source: PreparedGit,
     pub recipe: Recipe,
     pub inputs: Vec<InputRecord>,
+    pub git_sources: std::collections::BTreeMap<String, GitSourceRecord>,
 }
 
 /// Snapshot paths are relative to the published recipe bundle.
@@ -671,6 +672,13 @@ pub struct InputRecord {
     pub mode: u32,
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct GitSourceRecord {
+    pub commit: String,
+    pub sha256: String,
+    pub timestamp: u64,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Provenance {
     pub format_version: u32,
@@ -678,6 +686,8 @@ pub struct Provenance {
     pub source_commit: String,
     pub source_sha256: String,
     pub source_reference: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub git_sources: std::collections::BTreeMap<String, GitSourceRecord>,
     pub inputs: Vec<InputRecord>,
 }
 
@@ -690,8 +700,27 @@ impl GitSource {
         policy: &crate::cache::CachePolicy,
         destination: &Path,
     ) -> Result<PreparedRecipe, String> {
-        self.prepare_recipe_inner(recipe_path, cache, policy, destination)
+        self.prepare_recipe_inner(recipe_path, cache, policy, destination, None)
             .map_err(|message| format!("{}: {message}", recipe_path.display()))
+    }
+
+    pub fn prepare_recipe_for(
+        &self,
+        recipe_path: &Path,
+        cache: &crate::cache::Cache,
+        policy: &crate::cache::CachePolicy,
+        destination: &Path,
+        recipe: &Recipe,
+        target: (&str, &str),
+    ) -> Result<PreparedRecipe, String> {
+        self.prepare_recipe_inner(
+            recipe_path,
+            cache,
+            policy,
+            destination,
+            Some((recipe, target)),
+        )
+        .map_err(|message| format!("{}: {message}", recipe_path.display()))
     }
 
     /// Prepare a complete recipe source bundle. No build is performed.
@@ -702,6 +731,7 @@ impl GitSource {
         cache: &crate::cache::Cache,
         policy: &crate::cache::CachePolicy,
         destination: &Path,
+        planned: Option<(&Recipe, (&str, &str))>,
     ) -> Result<PreparedRecipe, String> {
         use sha2::{Digest, Sha256};
         use std::io::Write;
@@ -726,6 +756,17 @@ impl GitSource {
             .map_err(|error| error.to_string())?;
         let text = std::fs::read_to_string(&canonical).map_err(|error| error.to_string())?;
         let recipe = Recipe::parse(recipe_path, &text).map_err(|error| error.message)?;
+        let recipe = if let Some((expected, (suite, architecture))) = planned {
+            recipe
+                .jobs_for_target(suite, architecture)?
+                .into_iter()
+                .find(|candidate| candidate == expected)
+                .ok_or_else(|| {
+                    t!("engine.recipe_changed", path = recipe_path.display()).into_owned()
+                })?
+        } else {
+            recipe
+        };
         let expected = Self::from_recipe(&recipe)?;
         if self.reference != expected.reference
             || matches!(&self.remote, GitRemote::Https(url) if url != &recipe.source)
@@ -780,6 +821,49 @@ impl GitSource {
             .map(|input| (input.declared.clone(), staging.path().join(&input.snapshot)))
             .collect();
         crate::patches::apply(&source, &patches)?;
+        let mut git_sources = std::collections::BTreeMap::new();
+        if !recipe.git_sources.is_empty() {
+            let directory = source.directory.join("git-sources");
+            std::fs::create_dir(&directory)
+                .map_err(|error| format!("{}: {error}", directory.display()))?;
+            for (name, input) in &recipe.git_sources {
+                let extra = Self {
+                    remote: self.remote.clone(),
+                    reference: input.reference()?,
+                }
+                .prepare(cache, policy, &directory.join(name))?;
+                let sha256 = git_source_sha256(&extra.directory, &extra.commit)?;
+                if let Some(expected) = input.sha256.as_deref().filter(|value| *value != "skip") {
+                    if !sha256.eq_ignore_ascii_case(expected) {
+                        let message =
+                            t!("source.sha_mismatch", expected = expected, actual = &sha256);
+                        return Err(format!("git_sources.{name}: {message}"));
+                    }
+                }
+                let timestamp = run_git(
+                    Some(&extra.directory),
+                    &[
+                        "show".into(),
+                        "--no-patch".into(),
+                        "--format=%ct".into(),
+                        extra.commit.clone().into(),
+                        "--".into(),
+                    ],
+                )?;
+                let timestamp = String::from_utf8_lossy(&timestamp)
+                    .trim()
+                    .parse()
+                    .map_err(|_| t!("packaging.date").into_owned())?;
+                git_sources.insert(
+                    name.clone(),
+                    GitSourceRecord {
+                        commit: extra.commit,
+                        sha256,
+                        timestamp,
+                    },
+                );
+            }
+        }
         source.source_directory(recipe.sourcedir.as_deref().unwrap_or("."))?;
         for package in recipe.package.values() {
             if let Some(directory) = &package.sourcedir {
@@ -804,6 +888,7 @@ impl GitSource {
             source_commit: source.commit.clone(),
             source_sha256,
             source_reference: source.reference.clone(),
+            git_sources,
             inputs,
         };
         let metadata = toml::to_string(&provenance).map_err(|error| error.to_string())?;
@@ -818,6 +903,7 @@ impl GitSource {
             source,
             recipe,
             inputs: provenance.inputs,
+            git_sources: provenance.git_sources,
         })
     }
 }

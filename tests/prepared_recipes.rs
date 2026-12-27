@@ -298,3 +298,149 @@ fn changed_recipe_references_fail_before_acquisition() {
     assert!(!cache.root().exists());
     assert!(!directory.path().join("prepared").exists());
 }
+
+#[test]
+fn additional_git_branch_changes_the_package_version_and_checks_declared_digest() {
+    use makedebpkg::{packaging, sources::git_source_sha256};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (source, cache, recipes) = setup(directory.path());
+    let origin = directory.path().join("origin");
+    let primary = git(&origin, &["rev-parse", "HEAD"]);
+    git(&origin, &["switch", "-c", "legacy"]);
+    std::fs::write(origin.join("value"), "legacy\n").unwrap();
+    git(&origin, &["commit", "-qam", "Legacy source"]);
+    let legacy = git(&origin, &["rev-parse", "HEAD"]);
+    git(&origin, &["switch", "main"]);
+    let path = recipe(
+        &recipes,
+        "pkgver = 'latest'\n[git_sources.legacy]\nfrom = 'git:branch:legacy'\n",
+    );
+    let build = |name| {
+        source.prepare_recipe(
+            &path,
+            &cache,
+            &CachePolicy {
+                force_refresh: true,
+                ..CachePolicy::default()
+            },
+            &directory.path().join(name),
+        )
+    };
+    let first = build("first").unwrap();
+    assert_eq!(first.source.commit, primary);
+    assert_eq!(first.git_sources["legacy"].commit, legacy);
+    assert_eq!(
+        first.git_sources["legacy"].sha256,
+        git_source_sha256(&origin, &legacy).unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(first.source.directory.join("git-sources/legacy/value")).unwrap(),
+        "legacy\n"
+    );
+    let first = packaging::generate(&first, "trixie").unwrap();
+    assert!(first.version.contains(&legacy[..12]));
+
+    git(&origin, &["switch", "legacy"]);
+    std::fs::write(origin.join("value"), "updated legacy\n").unwrap();
+    git(&origin, &["commit", "-qam", "New legacy source"]);
+    let revised = git(&origin, &["rev-parse", "HEAD"]);
+    let second = build("second").unwrap();
+    assert_eq!(second.source.commit, primary);
+    let second = packaging::generate(&second, "trixie").unwrap();
+    assert_ne!(first.version, second.version);
+    assert!(second.version.contains(&revised[..12]));
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "{text}sha256 = '{}'\n",
+            git_source_sha256(&origin, &legacy).unwrap()
+        ),
+    )
+    .unwrap();
+    assert!(
+        build("mismatch")
+            .unwrap_err()
+            .contains("git_sources.legacy")
+    );
+    assert!(!directory.path().join("mismatch").exists());
+}
+
+#[test]
+fn scoped_git_outputs_use_their_own_branch_and_reject_a_changed_recipe() {
+    use makedebpkg::{config::Config, packaging, planner::Plan};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (source, cache, recipes) = setup(directory.path());
+    let origin = directory.path().join("origin");
+    let primary = git(&origin, &["rev-parse", "HEAD"]);
+    git(&origin, &["switch", "-c", "legacy"]);
+    std::fs::write(origin.join("value"), "legacy").unwrap();
+    git(&origin, &["commit", "-qam", "Legacy source"]);
+    let legacy = git(&origin, &["rev-parse", "HEAD"]);
+
+    let path = recipes.join("split.debscript");
+    let text = "
+pkgname = 'probe'
+source = 'https://example.invalid/probe.git'
+from = 'git:branch:main'
+buildsystem = 'makefile'
+pkgver = 'latest'
+packages = ['probe-main', 'probe-legacy']
+[package.probe-legacy]
+from = 'git:branch:legacy'
+pkgver = '2.0'
+";
+    std::fs::write(&path, text).unwrap();
+    let config = Config {
+        suite: Some("trixie".into()),
+        architectures: vec!["amd64".into()],
+        ..Config::default()
+    };
+    let plan = Plan::prepare(std::slice::from_ref(&path), &config).unwrap();
+    let jobs = plan.groups.values().next().unwrap();
+    assert_eq!(jobs.len(), 2);
+
+    for (job, (expected_name, expected_commit)) in jobs
+        .iter()
+        .zip([("probe-main", &primary), ("probe-legacy", &legacy)])
+    {
+        assert_eq!(job.recipe.binary_names(), [expected_name]);
+        let mut git_source = GitSource::from_recipe(&job.recipe).unwrap();
+        git_source.remote = source.remote.clone();
+        let prepared = git_source
+            .prepare_recipe_for(
+                &path,
+                &cache,
+                &CachePolicy::default(),
+                &directory.path().join(expected_name),
+                &job.recipe,
+                ("trixie", "amd64"),
+            )
+            .unwrap();
+        assert_eq!(&prepared.source.commit, expected_commit);
+        let built = packaging::generate(&prepared, "trixie").unwrap();
+        if expected_name == "probe-main" {
+            assert!(built.version.contains(&primary[..12]));
+        } else {
+            assert_eq!(built.version, "2.0-makedebpkg1");
+            std::fs::write(&path, text.replace("'2.0'", "'2.1'")).unwrap();
+            let target = directory.path().join("changed");
+            assert!(
+                git_source
+                    .prepare_recipe_for(
+                        &path,
+                        &cache,
+                        &CachePolicy::default(),
+                        &target,
+                        &job.recipe,
+                        ("trixie", "amd64"),
+                    )
+                    .is_err()
+            );
+            assert!(!target.exists());
+        }
+    }
+}

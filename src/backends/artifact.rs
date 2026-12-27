@@ -344,6 +344,7 @@ pub(crate) fn prepare(
             refreshed: false,
         },
         inputs: inputs.to_vec(),
+        git_sources: Default::default(),
     };
     crate::packaging::generate(&prepared, suite)
 }

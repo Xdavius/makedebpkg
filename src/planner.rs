@@ -161,31 +161,16 @@ impl Plan {
             let recipe = Recipe::parse(path, &text).map_err(|e| e.to_string())?;
             let suite = resolve_suite(path, &recipe, config)?;
             for architecture in &architectures {
-                let recipe = recipe.for_target(&suite, architecture)?;
-                crate::sources::inspect_local_inputs(&canonical, &recipe)
-                    .map_err(|message| format!("{}: {message}", path.display()))?;
-                if let Some(translation) = &recipe.translation {
-                    for allowed in translation.architectures.values() {
-                        if !allowed.is_empty()
-                            && !allowed
-                                .iter()
-                                .any(|a| a == "all" || a == "any" || a == architecture)
-                        {
-                            return Err(t!(
-                                "plan.arch_conflict",
-                                path = path.display(),
-                                architecture = architecture
-                            )
-                            .into_owned());
-                        }
-                    }
-                }
-                if !recipe.arch.is_empty()
-                    && !recipe
-                        .arch
-                        .iter()
-                        .any(|a| a == "all" || a == "any" || a == architecture)
-                {
+                let matches_arch = |candidate: &Recipe| {
+                    candidate.arch.is_empty()
+                        || candidate
+                            .arch
+                            .iter()
+                            .any(|a| a == "all" || a == "any" || a == architecture)
+                };
+                let mut candidates = recipe.jobs_for_target(&suite, architecture)?;
+                candidates.retain(|candidate| matches_arch(candidate));
+                if candidates.is_empty() || (!recipe.scoped_builds() && !matches_arch(&recipe)) {
                     return Err(t!(
                         "plan.arch_conflict",
                         path = path.display(),
@@ -193,28 +178,46 @@ impl Plan {
                     )
                     .into_owned());
                 }
-                let environment = Environment {
-                    suite: suite.clone(),
-                    architecture: architecture.clone(),
-                    backports: recipe.debian_backports || config.backports,
-                    repositories: repositories[&canonical].iter().cloned().collect(),
-                };
-                let jobs = groups.entry(environment).or_default();
-                for name in &recipe.binary_names() {
-                    if let Some(previous) = jobs
-                        .iter()
-                        .find(|job| job.recipe.binary_names().contains(name))
-                    {
-                        return Err(t!(
-                            "plan.output_conflict",
-                            path = path.display(),
-                            name = name,
-                            previous = previous.path.display()
-                        )
-                        .into_owned());
+                for recipe in candidates {
+                    crate::sources::inspect_local_inputs(&canonical, &recipe)
+                        .map_err(|message| format!("{}: {message}", path.display()))?;
+                    if let Some(translation) = &recipe.translation {
+                        for allowed in translation.architectures.values() {
+                            if !allowed.is_empty()
+                                && !allowed
+                                    .iter()
+                                    .any(|a| a == "all" || a == "any" || a == architecture)
+                            {
+                                return Err(t!(
+                                    "plan.arch_conflict",
+                                    path = path.display(),
+                                    architecture = architecture
+                                )
+                                .into_owned());
+                            }
+                        }
                     }
-                }
-                for recipe in crate::apt_artifact::build_recipes(&recipe)? {
+                    let environment = Environment {
+                        suite: suite.clone(),
+                        architecture: architecture.clone(),
+                        backports: recipe.debian_backports || config.backports,
+                        repositories: repositories[&canonical].iter().cloned().collect(),
+                    };
+                    let jobs = groups.entry(environment).or_default();
+                    for name in &recipe.binary_names() {
+                        if let Some(previous) = jobs
+                            .iter()
+                            .find(|job| job.recipe.binary_names().contains(name))
+                        {
+                            return Err(t!(
+                                "plan.output_conflict",
+                                path = path.display(),
+                                name = name,
+                                previous = previous.path.display()
+                            )
+                            .into_owned());
+                        }
+                    }
                     jobs.push(Job {
                         path: canonical.clone(),
                         recipe,

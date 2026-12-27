@@ -405,7 +405,7 @@ mod tests {
             let original = Recipe::load(&path).unwrap();
             for arch in &original.arch {
                 let target = original.for_target("trixie", arch).unwrap();
-                for unresolved in build_recipes(&target).unwrap() {
+                for unresolved in target.build_recipes().unwrap() {
                     let mut recipe = unresolved.clone();
                     resolver
                         .resolve(&mut recipe, arch, &cache, &policy)

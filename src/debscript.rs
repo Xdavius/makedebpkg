@@ -79,7 +79,29 @@ pub struct Package {
     pub coinstallable: Option<bool>,
     pub coinstallable_files: CoinstallableFiles,
     pub sourcedir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buildsystem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pkgver: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_variants: BTreeMap<String, ArtifactSource>,
     pub depends: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dkms_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dkms_config: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dkms_sources: Vec<String>,
     pub backup: Vec<String>,
     pub install_files: Vec<String>,
     pub files: Vec<String>,
@@ -87,6 +109,17 @@ pub struct Package {
     pub local_files: Vec<String>,
     #[serde(default)]
     pub scripts: Scripts,
+}
+
+impl Package {
+    fn has_acquisition_override(&self) -> bool {
+        self.source.is_some()
+            || self.from.is_some()
+            || self.kind.is_some()
+            || self.buildsystem.is_some()
+            || self.pkgver.is_some()
+            || self.sha256.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -147,6 +180,30 @@ pub struct NamedArtifactSource {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AdditionalGitSource {
+    pub from: String,
+    pub sha256: Option<String>,
+}
+
+impl AdditionalGitSource {
+    pub(crate) fn reference(&self) -> Result<GitReference, String> {
+        if let Some(branch) = self
+            .from
+            .strip_prefix("git:branch:")
+            .filter(|name| !name.is_empty())
+        {
+            return Ok(GitReference::Branch(branch.into()));
+        }
+        self.from
+            .strip_prefix("git:commit:")
+            .filter(|value| is_commit(value))
+            .map(|value| GitReference::Commit(value.to_ascii_lowercase()))
+            .ok_or_else(|| t!("recipe.git_source_pin").into_owned())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Recipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translation: Option<crate::translator::Translation>,
@@ -162,6 +219,8 @@ pub struct Recipe {
     pub source_variants: BTreeMap<String, ArtifactSource>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, NamedArtifactSource>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub git_sources: BTreeMap<String, AdditionalGitSource>,
     pub pkgver: Option<String>,
     pub epoch: Option<u64>,
     pub pkgrel: Option<String>,
@@ -329,6 +388,7 @@ impl Recipe {
 
     pub fn automatic_packages(&self) -> bool {
         self.packages.is_none()
+            && !self.scoped_builds()
             && !self.git_source()
             && !self.is_translated()
             && self.kind.as_deref() != Some("repository")
@@ -396,6 +456,114 @@ impl Recipe {
             .as_ref()
             .map_or_else(|| Ok(available.max(1)), |limit| limit.resolve(available))
     }
+    pub(crate) fn scoped_builds(&self) -> bool {
+        self.package.values().any(Package::has_acquisition_override)
+    }
+
+    pub(crate) fn split_builds(&self) -> bool {
+        self.scoped_builds() || crate::apt_artifact::grouped(self)
+    }
+
+    pub(crate) fn build_recipes(&self) -> Result<Vec<Self>, String> {
+        if !self.scoped_builds() {
+            return crate::apt_artifact::build_recipes(self);
+        }
+        let names = self.primary_packages();
+        if self.is_translated()
+            || self.repository.is_some()
+            || !self.optional_names().is_empty()
+            || !self.sources.is_empty()
+            || !self.git_sources.is_empty()
+            || self.package.keys().any(|name| !names.contains(name))
+        {
+            return Err(t!("recipe.package_builds").into_owned());
+        }
+
+        names
+            .iter()
+            .map(|name| {
+                let mut child = self.clone();
+                child.packages = Some(vec![name.clone()]);
+                let mut package = child.package.remove(name).unwrap_or_default();
+                child.package.clear();
+
+                if package.kind.as_deref() == Some("repository") {
+                    return Err(t!("recipe.package_builds").into_owned());
+                }
+                if let Some(kind) = package.kind.take() {
+                    child.kind = Some(kind);
+                }
+                if let Some(buildsystem) = package.buildsystem.take() {
+                    child.buildsystem = Some(buildsystem);
+                }
+                if let Some(source) = package.source.take() {
+                    child.source = source;
+                    child.sha256 = None;
+                    child.source_variants = std::mem::take(&mut package.source_variants);
+                } else if package.from.is_some() {
+                    child.sha256 = None;
+                    for variant in child.source_variants.values_mut() {
+                        variant.sha256 = None;
+                    }
+                }
+                if let Some(from) = package.from.take() {
+                    child.from = Some(from);
+                    child.branch = None;
+                    child.tag = None;
+                    child.release = None;
+                }
+                if let Some(checksum) = package.sha256.take() {
+                    child.sha256 = Some(checksum);
+                }
+                if let Some(version) = package.pkgver.take() {
+                    child.pkgver = Some(version);
+                }
+                if let Some(description) = package.pkgdesc.take() {
+                    child.pkgdesc = Some(description);
+                }
+                if !package.arch.is_empty() {
+                    child.arch = std::mem::take(&mut package.arch);
+                }
+                if child.kind.as_deref() == Some("meta") {
+                    if child.source.is_empty() {
+                        child.source = "meta".into();
+                    }
+                    if child.arch.is_empty() {
+                        child.arch.push("all".into());
+                    }
+                }
+                if child.from.as_deref() == Some("url") {
+                    child.sha256.get_or_insert_with(|| "skip".into());
+                }
+                if child.artifact_type() && package.sourcedir.is_some() {
+                    child.sourcedir = package.sourcedir.take();
+                }
+                if child.kind.as_deref() == Some("deb") {
+                    child.depends.append(&mut package.depends);
+                }
+                if package != Package::default() {
+                    child.package.insert(name.clone(), package);
+                }
+                Ok(child)
+            })
+            .collect()
+    }
+
+    pub(crate) fn jobs_for_target(
+        &self,
+        suite: &str,
+        architecture: &str,
+    ) -> Result<Vec<Self>, String> {
+        if self.scoped_builds() {
+            self.build_recipes()?
+                .iter()
+                .map(|recipe| recipe.for_target(suite, architecture))
+                .collect()
+        } else {
+            self.for_target(suite, architecture)?.build_recipes()
+        }
+    }
+
     pub(crate) fn for_target(&self, _suite: &str, _architecture: &str) -> Result<Self, String> {
         if self.is_translated() {
             return crate::translator::resolve(self, _suite, _architecture);
@@ -495,8 +663,18 @@ impl Recipe {
             message: error.to_string(),
         })?;
         let recipe = Self::parse(path, &text)?;
+        for binary in recipe.build_recipes().map_err(|message| RecipeError {
+            path: path.into(),
+            message,
+        })? {
+            Self::check_inputs(path, &binary)?;
+        }
+        Ok(recipe)
+    }
+
+    fn check_inputs(path: &Path, recipe: &Self) -> Result<(), RecipeError> {
         let inputs =
-            crate::sources::inspect_local_inputs(path, &recipe).map_err(|message| RecipeError {
+            crate::sources::inspect_local_inputs(path, recipe).map_err(|message| RecipeError {
                 path: path.into(),
                 message,
             })?;
@@ -536,7 +714,7 @@ impl Recipe {
                 )?;
             }
         }
-        Ok(recipe)
+        Ok(())
     }
 
     pub fn parse(path: &Path, text: &str) -> Result<Self, RecipeError> {
@@ -612,15 +790,8 @@ impl Recipe {
                 message: t!("translator.internal").into_owned(),
             });
         }
-        if recipe.from.as_deref() == Some("url") {
+        if recipe.from.as_deref() == Some("url") && !recipe.scoped_builds() {
             recipe.sha256.get_or_insert_with(|| "skip".into());
-            if recipe.pkgver.as_deref() != Some("latest")
-                || !recipe.source_variants.is_empty()
-                || !recipe.repology.is_empty()
-                || !recipe.version_from_download()
-            {
-                return Err(error(t!("artifact.url_fields").into_owned()));
-            }
         }
         recipe.validate().map_err(|message| RecipeError {
             path: path.into(),
@@ -688,7 +859,8 @@ impl Recipe {
             if !package_name(name) || !seen.insert(name) {
                 return Err(t!("recipe.invalid_name", name = format!("{name:?}")).into_owned());
             }
-            if self.coinstallable(name) == Some(true)
+            if !self.scoped_builds()
+                && self.coinstallable(name) == Some(true)
                 && (self.binary_architecture(
                     name,
                     if self.arch.iter().any(|arch| arch == "all") {
@@ -703,11 +875,19 @@ impl Recipe {
                 return Err(t!("recipe.coinstallable").into_owned());
             }
         }
-        if crate::apt_artifact::grouped(self) {
-            for recipe in crate::apt_artifact::build_recipes(self)? {
+        if self.split_builds() {
+            for recipe in self.build_recipes()? {
                 recipe.validate()?;
             }
             return Ok(());
+        }
+        if self.from.as_deref() == Some("url")
+            && (self.pkgver.as_deref() != Some("latest")
+                || !self.source_variants.is_empty()
+                || !self.repology.is_empty()
+                || !self.version_from_download())
+        {
+            return Err(t!("artifact.url_fields").into_owned());
         }
         if self.source.is_empty() && self.sources.is_empty() {
             return Err(t!("recipe.empty_source").into());
@@ -724,6 +904,22 @@ impl Recipe {
         }
         let artifact = self.artifact_type();
         let git = self.git_source() && !artifact;
+        if !self.git_sources.is_empty() && !git {
+            return Err(t!("recipe.git_sources").into_owned());
+        }
+        for (name, source) in &self.git_sources {
+            if !crate::config::valid_optional_group(name) {
+                return Err(t!("recipe.git_source_name", name = name).into_owned());
+            }
+            let reference = source.reference()?;
+            reference.remote_ref()?;
+            match source.sha256.as_deref() {
+                Some(sha256)
+                    if sha256.len() == 64 && sha256.bytes().all(|c| c.is_ascii_hexdigit()) => {}
+                None | Some("skip") if !reference.pinned() => {}
+                _ => return Err(t!("recipe.git_source_pin").into_owned()),
+            }
+        }
         let legacy_git = self.branch.is_some() || self.tag.is_some() || self.release.is_some();
         let git_reference = self
             .git_source()
@@ -992,13 +1188,7 @@ impl Recipe {
                 validate_description(&format!("package.{name}.pkgdesc"), description)?;
             }
         }
-        if self.kind.as_deref() != Some("dkms")
-            && (self.dkms_name.is_some()
-                || self.dkms_config.is_some()
-                || !self.dkms_sources.is_empty())
-        {
-            return Err(t!("recipe.dkms_fields").into());
-        }
+        crate::backends::dkms::validate(self, names)?;
         for (field, value) in [
             ("sourcedir", &self.sourcedir),
             ("dkms_config", &self.dkms_config),
@@ -1064,6 +1254,12 @@ impl Recipe {
             }
             if let Some(value) = &package.sourcedir {
                 relative_path(&format!("package.{name}.sourcedir"), value)?;
+            }
+            if let Some(value) = &package.dkms_config {
+                relative_path(&format!("package.{name}.dkms_config"), value)?;
+            }
+            for value in &package.dkms_sources {
+                relative_path(&format!("package.{name}.dkms_sources"), value)?;
             }
             for value in &package.backup {
                 relative_path(&format!("package.{name}.backup"), value)?;
@@ -1194,19 +1390,21 @@ impl Recipe {
             }
         }
         for (name, package) in &self.package {
-            for value in &package.depends {
-                let value =
-                    crate::artifact_metadata::relation_template(self, value, template_version)?;
-                crate::dependencies::Relation::parse(&format!("package.{name}.depends"), &value)?;
+            for (field, values) in [
+                ("depends", &package.depends),
+                ("conflicts", &package.conflicts),
+            ] {
+                let field = format!("package.{name}.{field}");
+                for value in values {
+                    single_line(&field, value)?;
+                    let value =
+                        crate::artifact_metadata::relation_template(self, value, template_version)?;
+                    crate::dependencies::Relation::parse(&field, &value)?;
+                }
             }
         }
-        for value in [&self.url, &self.dkms_name].into_iter().flatten() {
-            single_line("url/dkms_name", value)?;
-        }
-        for (name, package) in &self.package {
-            for value in &package.depends {
-                single_line(&format!("package.{name}.depends"), value)?;
-            }
+        if let Some(url) = &self.url {
+            single_line("url", url)?;
         }
         if self.arch.iter().any(|arch| {
             arch.is_empty()
@@ -1234,7 +1432,21 @@ fn normalize_architecture_sources(table: &mut toml::Table) -> Result<(), String>
         if let Some(entries) = table.get_mut(field).and_then(toml::Value::as_table_mut) {
             for (_, entry) in entries.iter_mut() {
                 if let Some(entry) = entry.as_table_mut() {
-                    normalize_source_fields(entry, variants, &architectures)?;
+                    let package_architectures: Vec<String> = entry
+                        .get("arch")
+                        .and_then(toml::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(toml::Value::as_str)
+                        .filter(|arch| *arch != "all")
+                        .map(str::to_owned)
+                        .collect();
+                    let applicable = if field == "package" && !package_architectures.is_empty() {
+                        &package_architectures
+                    } else {
+                        &architectures
+                    };
+                    normalize_source_fields(entry, variants, applicable)?;
                 }
             }
         }
@@ -1325,6 +1537,28 @@ fn normalize_source_fields(
 }
 
 fn normalize_package_sources(table: &mut toml::Table) -> Result<(), String> {
+    // Keep named binary archives in a shared build unless a package
+    // explicitly overrides its build settings.
+    if table
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|packages| {
+            packages
+                .values()
+                .filter_map(toml::Value::as_table)
+                .any(|package| {
+                    ["from", "type", "buildsystem", "pkgver"]
+                        .iter()
+                        .any(|field| package.contains_key(*field))
+                        || (table.get("type").and_then(toml::Value::as_str) != Some("binary")
+                            && ["source", "sha256"]
+                                .iter()
+                                .any(|field| package.contains_key(*field)))
+                })
+        })
+    {
+        return Ok(());
+    }
     let mut package_sources = toml::Table::new();
     if let Some(packages) = table.get_mut("package").and_then(toml::Value::as_table_mut) {
         for (name, value) in packages {

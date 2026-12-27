@@ -1,78 +1,189 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! DKMS source packaging and module metadata.
-//!
 
-use crate::{packaging::make_quote, sources::PreparedRecipe};
+use crate::{
+    debscript::Recipe, dependencies::package_name, packaging::make_quote, sources::PreparedRecipe,
+};
 use rust_i18n::t;
-use std::{fmt::Write, path::Path};
+use std::{collections::BTreeMap, fmt::Write, path::Path};
+
+pub(crate) fn module_for<'a>(recipe: &'a Recipe, name: &'a str, single: bool) -> Option<&'a str> {
+    let default = name.strip_suffix("-dkms").unwrap_or(name);
+    match recipe.package.get(name) {
+        Some(package) if package.dkms_config.is_some() => {
+            Some(package.dkms_name.as_deref().unwrap_or(default))
+        }
+        _ if single => Some(recipe.dkms_name.as_deref().unwrap_or(default)),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate(recipe: &Recipe, names: &[String]) -> Result<(), String> {
+    let global = recipe.dkms_name.is_some()
+        || recipe.dkms_config.is_some()
+        || !recipe.dkms_sources.is_empty();
+    let scoped = recipe.package.values().any(|package| {
+        package.dkms_name.is_some()
+            || package.dkms_config.is_some()
+            || !package.dkms_sources.is_empty()
+    });
+    if recipe.kind.as_deref() != Some("dkms") {
+        if global || scoped {
+            return Err(t!("recipe.dkms_fields").into_owned());
+        }
+        if recipe
+            .package
+            .values()
+            .any(|package| !package.conflicts.is_empty())
+        {
+            return Err(t!("recipe.dkms_package_conflicts").into_owned());
+        }
+        return Ok(());
+    }
+
+    let single = names.len() == 1;
+    if global && (!single || scoped)
+        || !single && !scoped
+        || recipe.package.values().any(|package| {
+            (package.dkms_name.is_some() || !package.dkms_sources.is_empty())
+                && package.dkms_config.is_none()
+        })
+    {
+        return Err(t!("recipe.dkms_outputs").into_owned());
+    }
+
+    let mut modules: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for name in names {
+        if let Some(module) = module_for(recipe, name, single) {
+            if !package_name(module) {
+                return Err(t!("backend.dkms_config").into_owned());
+            }
+            modules.entry(module).or_default().push(name);
+        }
+    }
+    for (module, outputs) in modules {
+        for &name in &outputs {
+            for &other in &outputs {
+                if name != other
+                    && !recipe.package[name]
+                        .conflicts
+                        .iter()
+                        .any(|value| value == other)
+                {
+                    return Err(t!(
+                        "recipe.dkms_conflict",
+                        module = module,
+                        package = name,
+                        other = other
+                    )
+                    .into_owned());
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 pub fn rules(prepared: &PreparedRecipe, debian: &Path, version: &str) -> Result<String, String> {
     let recipe = &prepared.recipe;
-    let name = &recipe.binary_names()[0];
-    let module = recipe
-        .dkms_name
-        .as_deref()
-        .unwrap_or_else(|| name.strip_suffix("-dkms").unwrap_or(name));
-    if !crate::dependencies::package_name(module) {
-        return Err(t!("backend.dkms_config").into_owned());
-    }
-    let root = &prepared.source.directory;
-    let config = root
-        .join(recipe.dkms_config.as_deref().unwrap_or("dkms.conf"))
+    let names = recipe.binary_names();
+    validate(recipe, &names)?;
+    let checkout = prepared
+        .source
+        .directory
         .canonicalize()
-        .map_err(|e| e.to_string())?;
-    if !config.starts_with(root) || !config.is_file() {
-        return Err(t!("backend.dkms_config").into_owned());
-    }
-    let mut text = format!("PACKAGE_NAME=\"{module}\"\nPACKAGE_VERSION=\"#MODULE_VERSION#\"\n");
-    for line in std::fs::read_to_string(config)
-        .map_err(|e| e.to_string())?
-        .lines()
-    {
-        let trimmed = line.trim_start();
-        if ["PACKAGE_NAME", "PACKAGE_VERSION"].iter().any(|key| {
-            trimmed
-                .strip_prefix(key)
-                .is_some_and(|tail| tail.trim_start().starts_with('='))
-        }) {
-            continue;
-        }
-        writeln!(text, "{line}").unwrap();
-    }
-    std::fs::write(debian.join(format!("{name}.dkms")), text).map_err(|e| e.to_string())?;
+        .map_err(|error| error.to_string())?;
     let mut rules = format!(
-        "#!/usr/bin/make -f\n\n%:\n\tdh $@\n\noverride_dh_auto_configure:\noverride_dh_auto_clean:\noverride_dh_auto_build:\noverride_dh_auto_test:\n\noverride_dh_dkms:\n\tdh_dkms -V {}\n\noverride_dh_auto_install:\n\tinstall -d debian/{name}/usr/src/{module}-{version}\n\ttar --exclude=./debian --exclude=./.git --exclude=./dkms.conf -cf - --",
+        "#!/usr/bin/make -f\n\n%:\n\tdh $@\n\noverride_dh_auto_configure:\noverride_dh_auto_clean:\noverride_dh_auto_build:\noverride_dh_auto_test:\n\noverride_dh_dkms:\n\tdh_dkms -V {}\n\noverride_dh_auto_install:\n",
         make_quote(version)
     );
-    let entries = if recipe.dkms_sources.is_empty() {
-        vec![".".to_string()]
-    } else {
-        recipe.dkms_sources.clone()
-    };
-    for entry in entries {
-        let path = root
-            .join(&entry)
-            .canonicalize()
-            .map_err(|e| e.to_string())?;
-        if !path.starts_with(root)
-            || path.starts_with(root.join("debian"))
-            || path.starts_with(root.join(".git"))
-        {
+
+    for name in &names {
+        let Some(module) = module_for(recipe, name, names.len() == 1) else {
+            continue;
+        };
+        let package = recipe
+            .package
+            .get(name)
+            .filter(|package| package.dkms_config.is_some());
+        // Existing single-output fields are interpreted from the checkout root.
+        let (directory, config, entries) = if let Some(package) = package {
+            (
+                package.sourcedir.as_deref().unwrap_or("."),
+                package.dkms_config.as_deref().unwrap_or("dkms.conf"),
+                &package.dkms_sources,
+            )
+        } else {
+            (
+                ".",
+                recipe.dkms_config.as_deref().unwrap_or("dkms.conf"),
+                &recipe.dkms_sources,
+            )
+        };
+        let root = prepared.source.source_directory(directory)?;
+        if root.starts_with(checkout.join("debian")) || root.starts_with(checkout.join(".git")) {
             return Err(t!("backend.dkms_config").into_owned());
         }
-        write!(rules, " {}", make_quote(&entry)).unwrap();
+        let config_path = root
+            .join(config)
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        if !config_path.starts_with(&root) || !config_path.is_file() {
+            return Err(t!("backend.dkms_config").into_owned());
+        }
+
+        let mut text = format!("PACKAGE_NAME=\"{module}\"\nPACKAGE_VERSION=\"#MODULE_VERSION#\"\n");
+        for line in std::fs::read_to_string(config_path)
+            .map_err(|error| error.to_string())?
+            .lines()
+        {
+            let trimmed = line.trim_start();
+            if ["PACKAGE_NAME", "PACKAGE_VERSION"].iter().any(|key| {
+                trimmed
+                    .strip_prefix(key)
+                    .is_some_and(|tail| tail.trim_start().starts_with('='))
+            }) {
+                continue;
+            }
+            writeln!(text, "{line}").unwrap();
+        }
+        std::fs::write(debian.join(format!("{name}.dkms")), text)
+            .map_err(|error| error.to_string())?;
+
+        let destination = format!("debian/{name}/usr/src/{module}-{version}");
+        let target = make_quote(&destination);
+        writeln!(rules, "\tinstall -d {target}").unwrap();
+        write!(
+            rules,
+            "\ttar -C {} --exclude=./debian --exclude=./.git --exclude=./dkms.conf -cf - --",
+            make_quote(directory)
+        )
+        .unwrap();
+        if entries.is_empty() {
+            rules.push_str(" '.'");
+        }
+        for entry in entries {
+            let path = root
+                .join(entry)
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            if !path.starts_with(&root)
+                || path.starts_with(checkout.join("debian"))
+                || path.starts_with(checkout.join(".git"))
+            {
+                return Err(t!("backend.dkms_config").into_owned());
+            }
+            write!(rules, " {}", make_quote(entry)).unwrap();
+        }
+        writeln!(rules, " | tar -xf - -C {target}").unwrap();
+        writeln!(
+            rules,
+            "\tprintf '%s\\n' {} > {}",
+            make_quote(version),
+            make_quote(&format!("{destination}/VERSION"))
+        )
+        .unwrap();
     }
-    writeln!(
-        rules,
-        " | tar -xf - -C debian/{name}/usr/src/{module}-{version}"
-    )
-    .unwrap();
-    writeln!(
-        rules,
-        "\tprintf '%s\\n' {} > debian/{name}/usr/src/{module}-{version}/VERSION",
-        make_quote(version)
-    )
-    .unwrap();
     Ok(rules)
 }

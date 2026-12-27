@@ -75,6 +75,7 @@ pub(crate) fn prepare_snapshot(
         },
         recipe: recipe.clone(),
         inputs,
+        git_sources: Default::default(),
     };
     generate(&prepared, suite, &program)
 }

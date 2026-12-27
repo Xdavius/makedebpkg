@@ -2,8 +2,10 @@
 
 Moteur Rust autonome de construction de paquets Debian. Le moteur et son plugin
 Pacscript sont développés sur [makedebpkg](https://github.com/Xdavius/makedebpkg),
-branche `main`. Le [dépôt de recettes](https://github.com/Xdavius/makedebpkg-recipes)
-utilise aussi `main`. Les clients restent dans le fork Debstall en veille.
+sur la branche `develop`. Le [dépôt de recettes](https://github.com/Xdavius/makedebpkg-recipes)
+utilise aussi `develop` pour le travail en cours. Les recettes publiées
+suivent la branche `main` du moteur. Les clients restent dans le fork Debstall
+en veille.
 
 Le [modèle de recette](https://github.com/Xdavius/makedebpkg-recipes/blob/main/sample.debscript)
 donne les champs et valeurs possibles. Le [guide Debscript](docs/DEBSCRIPT.md)

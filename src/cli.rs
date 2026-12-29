@@ -16,6 +16,7 @@ enum Mode {
     Validate,
     Plan,
     CheckChroots,
+    PrepareBases,
 }
 
 struct Options {
@@ -167,23 +168,22 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
         return match crate::planner::Plan::prepare(&paths, &config) {
             Ok(plan) => {
-                if mode == Mode::Build {
-                    return match crate::engine::run(&plan, &config, &output)
-                        .and_then(|paths| crate::output::print_paths(&paths, print0))
-                    {
+                let result = match mode {
+                    Mode::Build => Some(
+                        crate::engine::run(&plan, &config, &output)
+                            .and_then(|paths| crate::output::print_paths(&paths, print0)),
+                    ),
+                    Mode::CheckChroots => Some(
+                        crate::chroot::check_plan(&plan, &config)
+                            .map(|()| println!("{}", t!("session.checked"))),
+                    ),
+                    Mode::PrepareBases => Some(crate::chroot::base::prepare_plan(&plan, &config)),
+                    Mode::Plan | Mode::Validate => None,
+                };
+                if let Some(result) = result {
+                    crate::chroot::archives::maintain(&config);
+                    return match result {
                         Ok(()) => ExitCode::SUCCESS,
-                        Err(error) => {
-                            eprintln!("makedebpkg: {error}");
-                            ExitCode::FAILURE
-                        }
-                    };
-                }
-                if mode == Mode::CheckChroots {
-                    return match crate::chroot::check_plan(&plan, &config) {
-                        Ok(()) => {
-                            println!("{}", t!("session.checked"));
-                            ExitCode::SUCCESS
-                        }
                         Err(error) => {
                             eprintln!("makedebpkg: {error}");
                             ExitCode::FAILURE
@@ -266,10 +266,15 @@ fn parse(arguments: Vec<OsString>) -> Result<Options, String> {
         if !literal && argument == "--" {
             literal = true;
         } else if !literal
-            && (argument == "--validate" || argument == "--plan" || argument == "--check-chroots")
+            && (argument == "--validate"
+                || argument == "--plan"
+                || argument == "--check-chroots"
+                || argument == "--prepare-bases")
         {
             let selected = if argument == "--check-chroots" {
                 Mode::CheckChroots
+            } else if argument == "--prepare-bases" {
+                Mode::PrepareBases
             } else if argument == "--plan" {
                 Mode::Plan
             } else {
@@ -390,7 +395,7 @@ fn parse(arguments: Vec<OsString>) -> Result<Options, String> {
     if mode != Mode::Build && (output.is_some() || print0) {
         return Err(t!("engine.build_options").into_owned());
     }
-    if mode == Mode::CheckChroots
+    if matches!(mode, Mode::CheckChroots | Mode::PrepareBases)
         && (!config.selected_packages.is_empty() || !config.selected_optional_groups.is_empty())
     {
         return Err(t!("cli.package_mode").into_owned());
@@ -411,12 +416,13 @@ fn print_help() -> ExitCode {
         "makedebpkg {}\n\n{}",
         env!("CARGO_PKG_VERSION"),
         format_args!(
-            "{}\n\n{}\n{}\n\n{}\n\n{}\n\n{}",
+            "{}\n\n{}\n{}\n\n{}\n\n{}\n{}\n\n{}",
             t!("cli.help"),
             t!("cli.package_help"),
             t!("cli.optional_help"),
             t!("cli.cache_help"),
             t!("cli.session_help"),
+            t!("cli.base_help"),
             t!("cli.hash_usage")
         )
     );

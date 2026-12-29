@@ -15,6 +15,7 @@ pub struct Config {
     pub default_architectures: Vec<String>,
     pub cache_dir: Option<std::path::PathBuf>,
     pub cache_ttl_hours: Option<u64>,
+    pub apt_cache_max_gib: Option<u64>,
     pub refresh: bool,
     pub lintian: bool,
     pub cache_explicit: bool,
@@ -82,6 +83,7 @@ pub fn suite_from_os_release(text: &str) -> Result<String, String> {
 }
 
 pub const DEFAULT_CACHE_TTL_HOURS: u64 = 24;
+pub const DEFAULT_APT_CACHE_MAX_GIB: u64 = 5;
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -91,6 +93,7 @@ pub struct FileConfig {
     pub backports: bool,
     pub cache_dir: Option<std::path::PathBuf>,
     pub cache_ttl_hours: Option<u64>,
+    pub apt_cache_max_gib: Option<u64>,
 }
 
 impl FileConfig {
@@ -123,6 +126,11 @@ impl FileConfig {
             return Err(t!("config.cache_absolute", path = path.display()).into_owned());
         }
         cache_ttl(settings.cache_ttl_hours.unwrap_or(DEFAULT_CACHE_TTL_HOURS))?;
+        apt_cache_limit(
+            settings
+                .apt_cache_max_gib
+                .unwrap_or(DEFAULT_APT_CACHE_MAX_GIB),
+        )?;
         Ok(settings)
     }
 }
@@ -140,6 +148,7 @@ impl Config {
         if self.cache_ttl_hours.is_none() {
             self.cache_ttl_hours = settings.cache_ttl_hours;
         }
+        self.apt_cache_max_gib = settings.apt_cache_max_gib;
     }
 
     pub fn cache_policy(&self) -> Result<crate::cache::CachePolicy, String> {
@@ -148,6 +157,16 @@ impl Config {
             force_refresh: self.refresh,
         })
     }
+
+    pub(crate) fn apt_cache_limit(&self) -> Result<Option<u64>, String> {
+        apt_cache_limit(self.apt_cache_max_gib.unwrap_or(DEFAULT_APT_CACHE_MAX_GIB))
+    }
+}
+
+fn apt_cache_limit(gib: u64) -> Result<Option<u64>, String> {
+    gib.checked_mul(1 << 30)
+        .map(|bytes| (bytes != 0).then_some(bytes))
+        .ok_or_else(|| t!("config.apt_cache_limit").into_owned())
 }
 
 pub fn cache_ttl(hours: u64) -> Result<std::time::Duration, String> {

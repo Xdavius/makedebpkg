@@ -250,8 +250,8 @@ fn check_cli_applies_cache_policy_and_prepares_declared_repositories() {
         // The fake bootstrap exports no lists; provide one checked payload.
         let cache = std::fs::read_dir(directory.path().join("cache/apt"))
             .unwrap()
-            .next()
-            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.file_type().unwrap().is_dir())
             .unwrap()
             .path();
         std::fs::write(cache.join("lists/fixture"), "verified index").unwrap();

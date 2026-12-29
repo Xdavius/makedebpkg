@@ -27,6 +27,70 @@ fn recipe(root: &Path, name: &str, extra: &str) -> PathBuf {
 }
 
 #[test]
+fn build_session_passes_work_to_mmdebstrap_with_the_selected_temp_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let tool = root.path().join("mmdebstrap");
+    fs::write(
+        &tool,
+        "#!/bin/sh\nprintf '%s\\n' \"$TMPDIR\" \"$@\" > \"$0.arguments\"\nexit 37\n",
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let recipe = root.path().join("probe.debscript");
+    let temp = root.path().join("temp");
+    fs::create_dir(&temp).unwrap();
+
+    for (on_disk, expected) in [(false, temp.as_path()), (true, Path::new("/var/tmp"))] {
+        fs::write(
+            &recipe,
+            format!(
+                "pkgname = 'probe'\ntype = 'meta'\npkgver = '1'\narch = ['all']\nclean_build_on_disk = {on_disk}\n"
+            ),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_makedebpkg"))
+            .args(["--suite", "trixie", "--arch", "amd64", "--cache-dir"])
+            .arg(root.path().join("cache"))
+            .arg("--output-dir")
+            .arg(root.path().join("output"))
+            .arg(&recipe)
+            .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
+            .env("XDG_CONFIG_HOME", root.path())
+            .env("TMPDIR", &temp)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains("37"), "{stderr}");
+
+        let trace = fs::read_to_string(tool.with_extension("arguments")).unwrap();
+        assert_eq!(trace.lines().next(), expected.to_str());
+        let hooks = [
+            "sync-in",
+            "/build/",
+            "--session-worker",
+            "sync-out /output/",
+            "sync-out /cargo-cache/",
+            "sync-out /sources-cache/",
+            "sync-out /var/cache/apt/archives/",
+            "sync-out /var/lib/apt/lists/",
+            "test ! -f \"$1/build/failed\"",
+        ];
+        let mut remaining = trace.as_str();
+        for hook in hooks {
+            remaining = remaining
+                .split_once(hook)
+                .unwrap_or_else(|| panic!("missing or out-of-order hook {hook}:\n{trace}"))
+                .1;
+        }
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
 fn local_graph_orders_deduplicates_and_rejects_cycles() {
     let root = tempfile::tempdir().unwrap();
     let leaf = recipe(root.path(), "leaf", "");

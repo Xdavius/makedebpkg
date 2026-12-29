@@ -9,6 +9,10 @@ backports = false
 # Zero requires a refresh on every request.
 cache_ttl_hours = 24
 
+# Total size limit for cached APT archives, in GiB. Zero disables the size limit.
+# Archives unused for 30 days are removed independently of this setting.
+apt_cache_max_gib = 5
+
 # Defaults to $XDG_CACHE_HOME/makedebpkg-rs or $HOME/.cache/makedebpkg-rs.
 # An explicit directory in this file must be absolute.
 # cache_dir = "/var/cache/makedebpkg-rs"

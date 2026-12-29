@@ -34,9 +34,10 @@ release for `binary`, `deb` and `appimage` recipes, using matching asset types,
 architectures and optional filename patterns. The SHA256 is resolved before
 download, and the actual Debian version is read in the target environment for
 upstream `.deb` packages.
-Each compatible group gets one
-fresh chroot per invocation. APT installs build dependencies inside it;
-`dpkg-buildpackage` runs as a separate unprivileged user in a separate PID
+Each compatible group gets a fresh writable session per invocation, using a
+[cached Debian base](#persistent-debian-bases) with OverlayFS when available.
+APT installs build dependencies inside the session. `dpkg-buildpackage` runs
+as a separate unprivileged user in a separate PID
 namespace for each recipe. Its remaining processes terminate with that namespace.
 Builds run sequentially within each compatible group. Each recipe uses the target nproc result or its declared nproc_limit. Archives remain cached.
 The current chroot does not provide complete isolation against hostile code;
@@ -601,8 +602,109 @@ also reuse APT archives with environment-specific keys and session locks.
 The Git source API also uses freshness metadata, as described below. Index
 lists use the same freshness policy, and immutable Debian components are retained
 with integrity verification. The plan does not run
-refresh callbacks. Each build command creates fresh chroots while
-reusing verified downloads according to the agreed policy.
+refresh callbacks. Each build session reuses verified downloads from the cache.
+
+### Cache and build directory layout
+
+`CACHE` is the resolved cache directory above. `PROFILE` is
+`debian-v1-SUITE-ARCH-POLICY[-REPOSITORY-HASH]`. The policy is `base` or
+`backports`. Builds and chroot checks add the repository hash for groups
+with additional repositories. Base preparation uses the Debian profile
+without the repository hash.
+
+| Host path                                     | Contents                                                                            |
+| --------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `CACHE/apt/PROFILE/archives/`                 | APT `.deb` files downloaded for the chroot.                                         |
+| `CACHE/apt/PROFILE/lists/`                    | APT indexes and the local `.integrity` manifest.                                    |
+| `CACHE/apt/PROFILE/archive-usage.json`        | Last observed use of each cached `.deb`.                                             |
+| `CACHE/apt/PROFILE/metadata/indexes.success`  | Timestamp of the last successful index refresh.                                     |
+| `CACHE/apt/PROFILE/session.lock`, `logs/`     | Session lock and build logs for the profile.                                        |
+| `CACHE/apt/PROFILE/sources/`                  | Debian source components, recipe artifacts, translated sources and Git LFS objects. |
+| `CACHE/apt/PROFILE/cargo/registry/cache/`     | Downloaded Cargo crate archives.                                                    |
+| `CACHE/git/`, `CACHE/github-releases/`        | Git source cache and GitHub release metadata.                                       |
+| `CACHE/artifact-metadata/`, `CACHE/metadata/` | Artifact version and checksum metadata, plus freshness markers.                     |
+
+Inside the chroot, APT uses `/var/cache/apt/archives/` for the working copy
+of the archives and `/var/lib/apt/lists/` for the indexes. The session imports
+and exports the cache while holding `session.lock`. OverlayFS exports new or
+changed APT archives. APT verifies downloaded archives against its repository
+metadata. The default 24-hour TTL governs index freshness.
+
+After builds, chroot checks and base preparation, the engine removes cached
+APT archives unused for 30 days. It records archives selected by APT for
+installation and those installed during the initial mmdebstrap bootstrap.
+Copying or checking a cached archive does not renew its timestamp. Existing
+archives receive a 30-day grace period from their first observation.
+
+The engine then removes the least recently used archives across profiles until
+the cache is within the configured limit. Set `apt_cache_max_gib` in
+`config.toml` to change the default of 5 GiB. Set it to `0` to disable the
+size limit while keeping age-based eviction. A profile in use is skipped
+under its session lock and counts toward the limit. Its archives are eligible
+for eviction once a later cleanup finds it idle.
+
+| Purpose                             | Default host path                                                              |
+| ----------------------------------- | ------------------------------------------------------------------------------ |
+| Persistent Debian base (`lowerdir`) | `/var/cache/makedebpkg/chroots/UID/PROFILE/generation-*/root/`                 |
+| OverlayFS session in normal mode    | `/tmp/makedebpkg-overlay-*/`                                                   |
+| OverlayFS session in on-disk mode   | `/var/tmp/makedebpkg-overlay-*/`, then `/var/cache/makedebpkg/tmp/UID/`        |
+| Build input and output staging      | `makedebpkg-rs-*` under the normal temporary directory or the on-disk location |
+| Published packages                  | `packages/build-*/`, with the parent configurable through `--output-dir`       |
+
+An explicit `cache_dir` or `--cache-dir` moves the persistent base to
+`CACHE/chroots/UID/PROFILE/generation-*/root/` and the on-disk OverlayFS
+fallback to `CACHE/tmp/UID/`. The base uses its own 30-day idle retention.
+`upperdir` and `workdir` are subdirectories of the disposable OverlayFS
+session directory.
+
+## Persistent Debian bases
+
+Prepare the Debian bases for one or more local recipes with the existing target
+options.
+
+```sh
+makedebpkg --prepare-bases --suite trixie --arch amd64 --cache-dir ./cache recipe.debscript
+```
+
+Builds automatically prepare a base when OverlayFS is available.
+With an explicit `cache_dir` or `--cache-dir`, the bases live below
+`CACHE/chroots/UID/`. The default is `/var/cache/makedebpkg/chroots/UID/`.
+An administrator can provision the default directory by running
+`install -d -m 0700 -o UID -g GID /var/cache/makedebpkg/chroots/UID` with the
+build user's IDs. Run `makedebpkg` as that user. The cache records mmdebstrap's
+UID/GID mappings. Supply a separate cache directory for a different mapping.
+
+A base contains the Debian bootstrap packages for its suite, architecture and
+Backports policy. Use the same base for recipe groups that differ only in
+additional repositories. `--prepare-bases` uses the APT archive cache for the
+Debian bootstrap profile. The APT index TTL and its cache remain independent.
+
+The first request after 24 hours refreshes a private copy with `apt-get update`
+and `apt-get full-upgrade`. Pass `--refresh` to do this immediately. A successful
+refresh atomically publishes the new generation. A failed refresh reports the
+error and preserves the previous generation. Preparation cleans bases unused for
+30 days and retired generations with no open lease. An OverlayFS mount records
+the last use. For bases that have never been mounted, idle age starts at creation.
+
+OverlayFS uses a private, disposable `upperdir` and `workdir` on the same
+filesystem. A filesystem or mount failure before setup completes tries the next
+location in the table. If the base cache cannot be used, the engine goes directly
+to the mmdebstrap fallback. A recipe failure is reported from its active session.
+
+| Mode                  | First OverlayFS location | Second OverlayFS location      | Fresh mmdebstrap chroot                |
+| --------------------- | ------------------------ | ------------------------------ | -------------------------------------- |
+| Normal                | `/tmp`                   |                                | `/tmp` by default, respecting `TMPDIR` |
+| `clean_build_on_disk` | `/var/tmp`               | `/var/cache/makedebpkg/tmp/UID/` | `/var/tmp`                             |
+
+With an explicit cache directory, the second on-disk location is `CACHE/tmp/UID/`.
+An administrator can provision the default on-disk fallback directory with the
+same owner and mode (`0700`) as the base cache. The engine rejects an existing
+OverlayFS filesystem as an upper location and reports the failed location.
+On-disk sessions first mount their disposable upper layer with `volatile` to
+avoid synchronizing it to disk during package installation. If that option
+fails, the engine retries the standard OverlayFS mount at the same location.
+The lower directory, external caches and published packages live outside the
+volatile mount. [OverlayFS mount durability](https://docs.kernel.org/filesystems/overlayfs.html#volatile-mount)
 
 ## Native chroot checks
 
@@ -622,11 +724,8 @@ that group run before mmdebstrap removes the temporary root. A second command
 creates new roots. This mode checks the environment and does not compile recipes,
 install their build dependencies or prepare their sources.
 
-APT archives are synchronized into and out of the temporary root and retained
-under `CACHE/apt/debian-v1-SUITE-ARCH-POLICY[-REPOSITORY-HASH]/archives`.
-A Rust-held native flock serializes
-sessions writing the same cache. APT verifies downloaded archives against its
-repository metadata. Successful bootstraps preserve their archives; archive
+Chroot checks use the same [APT cache and per-profile lock](#cache-and-build-directory-layout).
+Successful bootstraps preserve their archives. Archive
 recovery after a failed bootstrap itself remains limited to mmdebstrap's hooks.
 
 Fresh index lists are reused for 24 hours by default, verified before use.

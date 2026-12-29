@@ -8,6 +8,7 @@ makedebpkg [OPTIONS] [--] RECIPE...
 makedebpkg --validate [--] RECIPE...
 makedebpkg --plan [OPTIONS] [--] RECIPE...
 makedebpkg --check-chroots [OPTIONS] [--] RECIPE...
+makedebpkg --prepare-bases [OPTIONS] [--] RECIPE...
 makedebpkg --metadata RECIPE
 makedebpkg --shell-metadata RECIPE
 makedebpkg --candidate-row RECIPE
@@ -25,6 +26,7 @@ formats supported by installed translators.
 | `--validate`                              | Validate recipes and local files without executing them.                          |
 | `--plan`                                  | Show ordered local prerequisites, compatible groups and cache settings.           |
 | `--check-chroots`                         | Create, check and remove temporary Debian build environments.                     |
+| `--prepare-bases`                         | Create or refresh the reusable Debian bases for the recipe targets.              |
 | `--metadata RECIPE`                       | Print the parsed recipe as JSON.                                                  |
 | `--shell-metadata RECIPE`                 | Print recipe metadata as shell-escaped assignments.                               |
 | `--candidate-row RECIPE`                  | Print one pipe-delimited candidate record for the recipe catalog.                 |
@@ -49,6 +51,10 @@ formats supported by installed translators.
 `--validate` and `--plan` perform no downloads and create no chroots.
 `--check-chroots` downloads the Debian packages needed for its temporary
 checks, without building recipes or installing their build dependencies.
+`--prepare-bases` prints one base root per Debian bootstrap profile. It uses
+the recipe targets and Backports settings and prepares the Debian base before
+recipe-specific repositories or build dependencies are added. See the [base
+cache documentation](ENGINE.md#persistent-debian-bases).
 Metadata modes inspect exactly one local recipe and do not execute its phases.
 The Git checksum modes operate on a local Git repository.
 

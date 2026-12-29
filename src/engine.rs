@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! One native bootstrap per group; recipes execute only in its target root.
+//! Recipes execute in a shared target session for each compatible group.
 
 use crate::{
-    chroot::{Session, shell_quote},
+    chroot::{Session, overlay::BuildBases},
     config::Config,
     output::Record,
     packaging::GeneratedPackaging,
@@ -94,27 +94,25 @@ pub fn run_with_sources(
         None
     };
     use std::os::unix::fs::PermissionsExt;
-    let staging = tempfile::Builder::new()
-        .prefix("makedebpkg-rs-")
-        .tempdir_in(
-            if plan
-                .groups
-                .values()
-                .flatten()
-                .any(|job| job.recipe.clean_build_on_disk)
-            {
-                PathBuf::from("/var/tmp")
-            } else {
-                std::env::temp_dir()
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))
-        .map_err(|e| e.to_string())?;
     let cache_root = config
         .cache_dir
         .as_ref()
         .ok_or_else(|| t!("config.cache_missing").into_owned())?;
+    let staging = if plan
+        .groups
+        .values()
+        .flatten()
+        .any(|job| job.recipe.clean_build_on_disk)
+    {
+        crate::chroot::overlay::disk_staging(config, cache_root)?
+    } else {
+        tempfile::Builder::new()
+            .prefix("makedebpkg-rs-")
+            .tempdir()
+            .map_err(|error| error.to_string())?
+    };
+    fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())?;
     let cache = crate::cache::Cache::new(cache_root.clone());
     let policy = config.cache_policy()?;
     let mut latest_releases = BTreeMap::new();
@@ -401,65 +399,21 @@ pub fn run_with_sources(
         fs::copy(executable, inputs.join("control")).map_err(|e| e.to_string())?;
         let result = group.join("output");
         fs::create_dir(&result).map_err(|e| e.to_string())?;
-        let mut session = Session::check(environment, jobs.len(), cache_root)?
+        let session = Session::check(environment, jobs.len(), cache_root)?
             .with_policy(config.cache_policy()?)
-            .on_disk(jobs.iter().any(|job| job.recipe.clean_build_on_disk));
-        let cargo_cache = session.cache_directory.join("cargo");
-        fs::create_dir_all(&cargo_cache).map_err(|e| e.to_string())?;
-        let sources_cache = session.cache_directory.join("sources");
-        fs::create_dir_all(&sources_cache).map_err(|e| e.to_string())?;
-        // Insert real work before archive extraction and suite arguments.
-        let position = session
-            .arguments
-            .iter()
-            .position(|argument| {
-                argument
-                    .to_string_lossy()
-                    .starts_with("--customize-hook=sync-out")
-            })
-            .expect("archive extraction hook");
-        let hooks = [
-            "--customize-hook=mkdir -p \"$1/sources-cache\"".to_string(),
-            format!(
-                "--customize-hook=sync-in {} /sources-cache/",
-                shell_quote(&sources_cache)?
-            ),
-            "--customize-hook=mkdir -p \"$1/build\" \"$1/output\" && chmod 700 \"$1/output\""
-                .to_string(),
-            format!("--customize-hook=sync-in {} /build/", shell_quote(&inputs)?),
-            "--customize-hook=mkdir -p \"$1/cargo-cache\"".to_string(),
-            format!(
-                "--customize-hook=sync-in {} /cargo-cache/",
-                shell_quote(&cargo_cache)?
-            ),
-            "--customize-hook=\"$1/build/control\" --session-worker \"$1\" \"$1/build/work.json\""
-                .to_string(),
-            format!(
-                "--customize-hook=sync-out /output/ {}",
-                shell_quote(&result)?
-            ),
-            format!(
-                "--customize-hook=sync-out /cargo-cache/ {}",
-                shell_quote(&cargo_cache)?
-            ),
-            format!(
-                "--customize-hook=sync-out /sources-cache/ {}",
-                shell_quote(&sources_cache)?
-            ),
-        ];
-        session
-            .arguments
-            .splice(position..position, hooks.into_iter().map(Into::into));
-        sessions.push(session);
+            .on_disk(jobs.iter().any(|job| job.recipe.clean_build_on_disk))
+            .with_build(inputs, result.clone());
+        sessions.push((session, environment));
         outputs.push(result);
     }
-    for (index, session) in sessions.iter().enumerate() {
+    let mut bases = BuildBases::new(config);
+    for (index, (session, environment)) in sessions.iter().enumerate() {
         cancellation.check()?;
         eprintln!(
             "{}",
             t!("engine.building", index = index + 1, total = sessions.len())
         );
-        session.run()?;
+        bases.run(session, environment)?;
     }
     let mut selected = Vec::new();
     let mut published_names = std::collections::BTreeSet::new();

@@ -186,6 +186,35 @@ fn repository_type_in_extra_dependencies_selects_apt_configuration_and_shared_gr
 }
 
 #[test]
+fn debian_control_ignores_comments_between_continuations() {
+    let root = tempfile::tempdir().unwrap();
+    let debian = root.path().join("bundle/source/debian");
+    fs::create_dir_all(&debian).unwrap();
+    fs::write(
+        debian.join("control"),
+        "# Package metadata\nSource: probe\nBuild-Depends: make,\n# skipped dependency\n debhelper-compat (= 13)\n\n# Binary metadata\n\nPackage: probe\nArchitecture: all\nDescription: Fixture\n # literal description text\n",
+    )
+    .unwrap();
+    fs::write(
+        debian.join("changelog"),
+        "probe (1.0-1) unstable; urgency=medium\n",
+    )
+    .unwrap();
+    let recipe = Recipe::parse(
+        Path::new("probe.debscript"),
+        "pkgname = 'probe'\nsource = 'probe'\nfrom = 'sid'\n",
+    )
+    .unwrap();
+
+    makedebpkg::sources_debian::adapt(root.path(), "bundle", &recipe, &[], "trixie").unwrap();
+
+    let control = fs::read_to_string(debian.join("control")).unwrap();
+    assert!(control.starts_with("Build-Depends: make,\n debhelper-compat (= 13)\n"));
+    assert!(control.contains("Description: Fixture\n # literal description text\n"));
+    assert!(!control.lines().any(|line| line.starts_with('#')));
+}
+
+#[test]
 fn debian_coinstallability_preserves_upstream_unless_explicitly_overridden() {
     for (field, architecture, expected) in [
         ("", "any", Some("foreign")),
@@ -311,6 +340,8 @@ fn native_cargo_dkms_debian_and_repository_share_a_session() {
         "/* Tiny DKMS packaging fixture; no kernel compilation. */\n",
     )
     .unwrap();
+    fs::create_dir(origin.join("debian")).unwrap();
+    fs::write(origin.join("debian/control"), "upstream packaging\n").unwrap();
     checked(
         Command::new("git")
             .arg("-C")
@@ -434,6 +465,10 @@ fn native_cargo_dkms_debian_and_repository_share_a_session() {
     )
     .unwrap();
     assert_eq!(again.len(), 4);
+    assert_eq!(
+        fs::read_to_string(origin.join("debian/control")).unwrap(),
+        "upstream packaging\n"
+    );
     assert_eq!(
         fs::read(cache.join("metadata/indexes.success")).unwrap(),
         before,

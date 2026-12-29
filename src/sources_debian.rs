@@ -403,12 +403,18 @@ pub fn adapt(
     let source = bundle.join("source");
     let debian = source.join("debian");
     let original = fs::read_to_string(debian.join("control")).map_err(|e| e.to_string())?;
+    // Only the source package control template allows comments between fields or continuations.
+    let control = original
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut paragraphs = Vec::new();
     let automatic = recipe.automatic_packages();
     let expected: BTreeSet<_> = recipe.binary_names().into_iter().collect();
     let mut present = BTreeSet::new();
     let mut binary_architectures = BTreeMap::new();
-    for paragraph in original
+    for paragraph in control
         .split("\n\n")
         .filter(|paragraph| !paragraph.trim().is_empty())
     {

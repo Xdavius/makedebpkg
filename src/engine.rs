@@ -253,6 +253,15 @@ pub fn run_with_sources(
                     return Err(t!("engine.recipe_changed", path = job.path.display()).into_owned());
                 }
                 prepared.recipe = recipe.clone();
+                // Git builds generate their own packaging in this temporary checkout.
+                let upstream = prepared.source.directory.join("debian");
+                if upstream
+                    .symlink_metadata()
+                    .is_ok_and(|entry| entry.is_dir())
+                {
+                    fs::remove_dir_all(&upstream)
+                        .map_err(|error| format!("{}: {error}", upstream.display()))?;
+                }
                 let packaging = crate::packaging::generate(&prepared, &environment.suite)?;
                 let cargo = std::fs::read_to_string(packaging.directory.join("rules"))
                     .map_err(|e| e.to_string())?

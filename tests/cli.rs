@@ -34,6 +34,145 @@ fn validation_accepts_multiple_recipes_and_checks_after_a_failure() {
 }
 
 #[test]
+fn recipe_lock_checks_the_fingerprint_of_declared_local_inputs() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut recipes = Vec::new();
+    for clone in ["first", "second"] {
+        let directory = temp.path().join(clone).join("nested");
+        fs::create_dir_all(&directory).unwrap();
+        for file in [
+            "xboxctl.debscript",
+            "fake-nano-write-reply.patch",
+            "70-xboxctl.rules",
+        ] {
+            fs::copy(format!("tests/fixtures/{file}"), directory.join(file)).unwrap();
+        }
+        recipes.push(directory.join("xboxctl.debscript"));
+    }
+
+    let path = recipes[0].to_str().unwrap();
+    let fingerprint = |path| {
+        let output = cli(&["--recipe-sha256", path]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let initial = fingerprint(path);
+    assert_eq!(initial, fingerprint(recipes[1].to_str().unwrap()));
+    assert_eq!(initial.len(), 64);
+    assert!(cli(&["--validate", path]).status.success());
+
+    let lock = recipes[0].with_extension("lock");
+    let lock_text = format!(
+        r#"schema = 1
+recipe_sha256 = "{initial}"
+updated_at = "2026-12-30T09:30:00Z"
+pkgver = "0.9.2"
+
+[package.xboxctl]
+source.amd64 = "https://example.org/xboxctl_0.9.2_amd64.deb"
+
+[[verified]]
+suite = "trixie"
+arch = "amd64"
+verified_at = "2026-12-30T09:30:00Z"
+"#
+    );
+    fs::write(&lock, &lock_text).unwrap();
+    assert_eq!(initial, fingerprint(path));
+    assert!(cli(&["--validate", path]).status.success());
+
+    for (malformed, diagnostic) in [
+        (
+            lock_text.replace("schema = 1", "schema = 2"),
+            "Unsupported recipe lock schema 2",
+        ),
+        (
+            lock_text.replace("suite = \"trixie\"", "suite = \"stable\""),
+            "Invalid or duplicate verified lock target stable/amd64",
+        ),
+    ] {
+        fs::write(&lock, malformed).unwrap();
+        let result = cli(&["--validate", path]);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains(diagnostic));
+    }
+    fs::write(&lock, lock_text).unwrap();
+    let patch = recipes[0].with_file_name("fake-nano-write-reply.patch");
+    let original_mode = fs::metadata(&patch).unwrap().permissions().mode();
+    fs::set_permissions(&patch, fs::Permissions::from_mode(original_mode ^ 0o011)).unwrap();
+    assert_eq!(initial, fingerprint(path));
+    fs::set_permissions(&patch, fs::Permissions::from_mode(original_mode ^ 0o100)).unwrap();
+    assert_ne!(initial, fingerprint(path));
+    fs::set_permissions(&patch, fs::Permissions::from_mode(original_mode)).unwrap();
+    assert_eq!(initial, fingerprint(path));
+    fs::write(&patch, "changed patch").unwrap();
+    let result = cli(&["--validate", path]);
+    assert_eq!(result.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("xboxctl.lock"));
+    assert!(error.contains("Recipe lock is stale"));
+}
+
+#[test]
+fn resolve_is_unverified_and_locked_build_requires_a_published_target() {
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("probe.debscript");
+    fs::write(
+        &path,
+        "pkgname='lock-probe'\npkgver='1.0'\ntype='meta'\narch=['all']\n",
+    )
+    .unwrap();
+    let path_arg = path.to_str().unwrap();
+    let cache = temp.path().join("cache");
+    let cache_arg = cache.to_str().unwrap();
+    let options = [
+        "--suite",
+        "trixie",
+        "--arch",
+        "amd64",
+        "--cache-dir",
+        cache_arg,
+        path_arg,
+    ];
+    let run = |mode| cli(&[&[mode][..], &options].concat());
+    let resolution = run("--resolve");
+    assert!(
+        resolution.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolution.stderr)
+    );
+    let text = String::from_utf8(resolution.stdout).unwrap();
+    let metadata: toml::Table = toml::from_str(&text).unwrap();
+    assert!(metadata.get("verified").is_none());
+    assert_eq!(
+        metadata["target"]["trixie"]["pkgver"]["amd64"].as_str(),
+        Some("1.0")
+    );
+    let sidecar = path.with_extension("lock");
+    assert!(!sidecar.exists());
+    let missing = run("--locked");
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("No recipe lock"));
+    fs::write(&sidecar, text).unwrap();
+    let unpublished = run("--locked");
+    assert_eq!(unpublished.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unpublished.stderr).contains("Invalid recipe lock"));
+    assert!(!cache.join("apt").exists());
+    assert_eq!(
+        cli(&["--locked", "--no-lock", path_arg]).status.code(),
+        Some(2)
+    );
+}
+
+#[test]
 fn usage_errors_are_distinct_from_recipe_errors() {
     for args in [&["--validate"][..], &["--validate", "--unknown"]] {
         assert_eq!(cli(args).status.code(), Some(2));
@@ -183,8 +322,8 @@ fn french_locale_translates_help_errors_and_plan() {
                 "amd64",
                 "tests/fixtures/mesa.debscript",
             ],
-            "target trixie contredit --suite bookworm",
-            false,
+            "Groupe 1 — bookworm / amd64",
+            true,
         ),
         (vec!["--invalid"], "option inconnue --invalid", false),
     ] {

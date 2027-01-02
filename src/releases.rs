@@ -397,6 +397,10 @@ fn asset_kind(name: &str, kind: &str) -> bool {
 }
 
 impl GithubRelease {
+    pub(crate) fn tag(&self) -> String {
+        self.tag_name.clone()
+    }
+
     pub(crate) fn package_version(&self) -> Result<String, String> {
         let version = self.tag_name.strip_prefix('v').unwrap_or(&self.tag_name);
         if !crate::dependencies::valid_version(version) {
@@ -473,6 +477,49 @@ impl GithubRelease {
         }
         Ok((asset, digest.to_owned()))
     }
+}
+
+pub(crate) fn release_commit(
+    repository: &str,
+    tag: &str,
+    cache: &crate::cache::Cache,
+    policy: &crate::cache::CachePolicy,
+) -> Result<String, String> {
+    let remote = format!("https://github.com/{repository}.git");
+    let reference = format!("refs/tags/{tag}");
+    let peeled = format!("{reference}^{{}}");
+    crate::artifact_metadata::cached_value(
+        cache,
+        policy,
+        &format!("release-commit:{remote}:{tag}"),
+        is_commit,
+        || {
+            run_git(None, &["check-ref-format".into(), reference.clone().into()])?;
+            let output = run_git(
+                None,
+                &[
+                    "ls-remote".into(),
+                    "--exit-code".into(),
+                    "--".into(),
+                    remote.into(),
+                    reference.clone().into(),
+                    peeled.clone().into(),
+                ],
+            )?;
+            let output = String::from_utf8_lossy(&output);
+            let find = |name| {
+                output
+                    .lines()
+                    .filter_map(|line| line.split_once('\t'))
+                    .find_map(|(commit, reference)| {
+                        (reference == name && is_commit(commit)).then(|| commit.to_owned())
+                    })
+            };
+            find(peeled.as_str())
+                .or_else(|| find(reference.as_str()))
+                .ok_or_else(|| t!("git.commit").into_owned())
+        },
+    )
 }
 
 #[cfg(test)]

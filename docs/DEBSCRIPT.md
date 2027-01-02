@@ -417,6 +417,12 @@ TTL and `--refresh`, and is resolved consistently across the target groups in
 one invocation. GitHub latest release recipes retain their existing resolution
 mechanism.
 
+To follow Rust's official binary distribution, use `rust_manifest` with a
+binary recipe and `pkgver = "latest"`. The version comes from the manifest's
+`pkg.rust.version`. Each expanded source filename selects the matching
+available archive URL and SHA-256 from the same manifest. A lock records
+these results for each build architecture.
+
 ## Versions, descriptions and defaults
 
 `pkgrel` defaults to `1`. Git sources use the fixed `pkgver` if supplied. With `pkgver = "latest"`,

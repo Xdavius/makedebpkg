@@ -3,6 +3,7 @@
 //! Recipes execute in a shared target session for each compatible group.
 
 use crate::{
+    build_locks::{BuildLocks, Mode as LockMode},
     chroot::{Session, overlay::BuildBases},
     config::Config,
     output::Record,
@@ -42,6 +43,8 @@ struct WorkJob {
     cargo: bool,
     recipe_from: Option<String>,
     required_repositories: Vec<String>,
+    #[serde(default)]
+    debian_pin: Option<crate::recipe_lock::Pin>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,10 +62,23 @@ struct BuiltJob {
 }
 
 pub fn run(plan: &Plan, config: &Config, output: &Path) -> Result<Vec<PathBuf>, String> {
+    run_locked(plan, config, output, &LockMode::Auto, None)
+}
+
+pub(crate) fn run_locked(
+    plan: &Plan,
+    config: &Config,
+    output: &Path,
+    mode: &LockMode,
+    root: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-    run_with_sources(plan, config, output, &executable, |job| {
-        crate::sources::GitSource::from_recipe(&job.recipe)
-    })
+    let source_for =
+        |job: &crate::planner::Job| crate::sources::GitSource::from_recipe(&job.recipe);
+    let locks = BuildLocks::prepare(mode, plan, config, root, &source_for)?;
+    let paths = run_prepared(plan, config, output, &executable, source_for, &locks)?;
+    locks.publish()?;
+    Ok(paths)
 }
 
 /// Explicit tool/source injection for integration tests. CLI recipes always use
@@ -73,6 +89,18 @@ pub fn run_with_sources(
     output: &Path,
     executable: &Path,
     source_for: impl Fn(&crate::planner::Job) -> Result<crate::sources::GitSource, String>,
+) -> Result<Vec<PathBuf>, String> {
+    let locks = BuildLocks::prepare(&LockMode::Auto, plan, config, None, &source_for)?;
+    run_prepared(plan, config, output, executable, source_for, &locks)
+}
+
+fn run_prepared(
+    plan: &Plan,
+    config: &Config,
+    output: &Path,
+    executable: &Path,
+    source_for: impl Fn(&crate::planner::Job) -> Result<crate::sources::GitSource, String>,
+    locks: &BuildLocks,
 ) -> Result<Vec<PathBuf>, String> {
     // Reject unsupported recipes across all groups before any download/bootstrap.
     for jobs in plan.groups.values() {
@@ -115,9 +143,7 @@ pub fn run_with_sources(
         .map_err(|e| e.to_string())?;
     let cache = crate::cache::Cache::new(cache_root.clone());
     let policy = config.cache_policy()?;
-    let mut latest_releases = BTreeMap::new();
-    let mut artifact_metadata = crate::artifact_metadata::Resolver::default();
-    let mut apt_artifacts = crate::apt_artifact::Resolver::default();
+    let mut resolver = crate::source_resolution::Resolver::default();
     let mut sessions = Vec::new();
     let mut outputs = Vec::new();
     for (group_index, (environment, jobs)) in plan.groups.iter().enumerate() {
@@ -150,6 +176,9 @@ pub fn run_with_sources(
             eprintln!("{}", t!("engine.preparing", path = job.path.display()));
             let destination = inputs.join(index.to_string());
             let mut recipe = job.recipe.clone();
+            let pin = locks.pin(environment, job);
+            let fingerprint = locks.fingerprint(&job.path);
+            let mut debian_pin = None;
             let mut dependencies = Vec::new();
             for (paths, build) in [
                 (&job.recipe.extramakedepends, true),
@@ -241,18 +270,29 @@ pub fn run_with_sources(
                 (Some(packaging), snapshots, false)
             } else if job.recipe.git_source() && !job.recipe.artifact_type() {
                 let source = source_for(job)?;
-                let mut prepared = source.prepare_recipe_for(
+                let mut prepared = source.prepare_recipe_locked(
                     &job.path,
                     &cache,
                     &policy,
                     &destination,
                     &job.recipe,
                     (&environment.suite, &environment.architecture),
+                    pin,
                 )?;
                 if prepared.recipe != job.recipe {
                     return Err(t!("engine.recipe_changed", path = job.path.display()).into_owned());
                 }
+                if let Some(fingerprint) = fingerprint {
+                    fingerprint.check_inputs(&prepared.inputs)?;
+                }
                 prepared.recipe = recipe.clone();
+                if let Some(pin) = pin {
+                    if pin.pkgver.as_deref()
+                        != Some(crate::packaging::git_upstream_version(&prepared)?.as_str())
+                    {
+                        return Err(t!("lock.field", field = "pkgver").into_owned());
+                    }
+                }
                 // Git builds generate their own packaging in this temporary checkout.
                 let upstream = prepared.source.directory.join("debian");
                 if upstream
@@ -274,58 +314,38 @@ pub fn run_with_sources(
                 if !current.contains(&job.recipe) {
                     return Err(t!("engine.recipe_changed", path = job.path.display()).into_owned());
                 }
-                let snapshots = crate::sources::snapshot_recipe(&job.path, &recipe, &destination)?;
-                if let Some((repository, selection)) =
-                    crate::backends::artifact::release_source(&recipe)
-                {
-                    let release =
-                        match latest_releases.entry((repository.to_ascii_lowercase(), selection)) {
-                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                            std::collections::btree_map::Entry::Vacant(entry) => {
-                                entry.insert(crate::releases::cached_latest_release(
-                                    repository, selection, &cache, &policy,
-                                )?)
-                            }
-                        };
-                    let architecture = if recipe.arch.iter().any(|arch| arch == "all") {
-                        "all"
+                let mut snapshots =
+                    crate::sources::snapshot_recipe(&job.path, &recipe, &destination)?;
+                if let Some(fingerprint) = fingerprint {
+                    fingerprint.check_inputs(&snapshots)?;
+                }
+                if let Some(pin) = pin {
+                    if recipe.artifact_type() {
+                        crate::source_resolution::apply_artifact(&mut recipe, pin)?;
+                        locks.stage_artifacts(
+                            environment,
+                            job,
+                            &destination,
+                            &mut snapshots,
+                            &recipe,
+                            &cache,
+                            &policy,
+                        )?;
+                    } else if recipe.kind.as_deref() == Some("repository") {
+                        crate::source_resolution::check_version(&recipe, pin)?;
                     } else {
-                        &environment.architecture
-                    };
-                    let kind = recipe.kind.as_deref().expect("release artifact kind");
-                    let (asset, sha256) = release.artifact(
-                        repository,
-                        kind,
-                        architecture,
-                        recipe.filename.as_deref(),
-                        recipe.sha256.as_deref(),
-                    )?;
-                    if recipe.fixed_pkgver().is_none() {
-                        recipe.pkgver = if kind == "deb" {
-                            None
-                        } else {
-                            Some(release.package_version()?)
-                        };
+                        crate::source_resolution::apply_debian(&mut recipe, pin)?;
+                        crate::sources_debian::stage_native_descriptor(
+                            &cache,
+                            &recipe,
+                            &destination,
+                            &mut snapshots,
+                        )?;
+                        debian_pin = Some(pin.clone());
                     }
-                    recipe.source = asset.browser_download_url.clone();
-                    recipe.sha256 = Some(sha256);
-                    recipe.from = None;
-                    recipe.release = None;
-                    recipe.tag = None;
-                    recipe.filename = None;
-                    if recipe.pkgver.is_some() {
-                        recipe.validate()?;
-                    }
+                } else {
+                    resolver.artifact(&mut recipe, &environment.architecture, &cache, &policy)?;
                 }
-                if recipe.apt_artifact() {
-                    apt_artifacts.resolve(
-                        &mut recipe,
-                        &environment.architecture,
-                        &cache,
-                        &policy,
-                    )?;
-                }
-                artifact_metadata.resolve(&mut recipe, &cache, &policy)?;
                 let packaging = if recipe.kind.as_deref() == Some("repository") {
                     Some(crate::repository::prepare_with_inputs(
                         &job.path,
@@ -353,6 +373,7 @@ pub fn run_with_sources(
                 inputs: snapshots,
                 cargo,
                 recipe_from: job.recipe.from.clone(),
+                debian_pin,
                 required_repositories: crate::planner::repository_dependencies(
                     &job.path,
                     &job.recipe,
@@ -397,6 +418,7 @@ pub fn run_with_sources(
                 inputs: Vec::new(),
                 cargo: false,
                 required_repositories: Vec::new(),
+                debian_pin: None,
             });
         }
         let manifest = inputs.join("work.json");
@@ -639,12 +661,13 @@ pub fn worker(root: &Path, manifest: &Path) -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
             prepared_packaging.insert(packaging)
         } else {
-            let descriptor = crate::sources_debian::acquire_cached(
+            let descriptor = crate::sources_debian::acquire_with_pin(
                 root,
                 &directory,
                 &job.recipe,
                 &job.inputs,
                 &source_policy,
+                job.debian_pin.as_ref(),
             )?;
             checked(target(root, "/usr/bin/chown").args([
                 "-R",

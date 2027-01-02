@@ -57,11 +57,8 @@ fn repository_policies_and_architectures_split_groups() {
 fn contradictions_and_duplicate_recipes_fail_before_execution() {
     let mut options = config();
     options.suite = Some("bookworm".into());
-    assert!(
-        Plan::prepare(&[recipe("mesa")], &options)
-            .unwrap_err()
-            .contains("target")
-    );
+    let plan = Plan::prepare(&[recipe("mesa")], &options).unwrap();
+    assert!(plan.groups.keys().all(|target| target.suite == "bookworm"));
     options.suite = Some("trixie".into());
     options.architectures = vec!["arm64".into()];
     assert!(

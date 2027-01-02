@@ -14,6 +14,9 @@ makedebpkg --shell-metadata RECIPE
 makedebpkg --candidate-row RECIPE
 makedebpkg --git-sha256 REPOSITORY [COMMIT_OR_REF]
 makedebpkg --git-sha512 REPOSITORY [COMMIT_OR_REF]
+makedebpkg --recipe-sha256 RECIPE.debscript
+makedebpkg --resolve [OPTIONS] RECIPE.debscript
+makedebpkg --lock [--resolution FILE] [OPTIONS] RECIPE.debscript
 makedebpkg --help
 makedebpkg --version
 ```
@@ -46,9 +49,20 @@ formats supported by installed translators.
 | `--refresh`                               | Refresh metadata even when the cached metadata is fresh.                          |
 | `--git-sha256 REPOSITORY [COMMIT_OR_REF]` | Calculate the canonical Git source SHA256 digest (default HEAD).                  |
 | `--git-sha512 REPOSITORY [COMMIT_OR_REF]` | Calculate the canonical Git source SHA512 digest (default HEAD).                  |
+| `--recipe-sha256 RECIPE.debscript`       | Calculate the fingerprint of a Debscript and its declared local inputs.           |
+| `--resolve`                              | Print a TOML resolution for one Debscript without creating a chroot.               |
+| `--lock`                                 | Build one Debscript and atomically replace its adjacent lock after success.       |
+| `--resolution FILE`                      | Reuse a resolution created by `--resolve` with `--lock`.                            |
+| `--locked`                               | Require a valid published lock for each Debscript and build target.                |
+| `--no-lock`                              | Resolve sources dynamically and bypass adjacent locks.                            |
 | `--`                                      | Treat all subsequent arguments as recipe paths.                                   |
 
 `--validate` and `--plan` perform no downloads and create no chroots.
+When a Debscript has an adjacent `.lock` file, `--validate` checks the
+schema 1 metadata, verified target entries and local recipe fingerprint.
+`--recipe-sha256` hashes the Debscript contents and, for each distinct declared
+local path, its contents and the owner execute bit tracked by Git. Its
+result is independent of the location of the clone.
 `--check-chroots` downloads the Debian packages needed for its temporary
 checks, without building recipes or installing their build dependencies.
 `--prepare-bases` prints one base root per Debian bootstrap profile. It uses
@@ -62,3 +76,33 @@ The Git checksum modes operate on a local Git repository.
 planning. Other declared outputs are still built and checked. Target,
 configuration and cache options apply to builds, planning and chroot checks.
 Verified downloads can be reused after a metadata refresh.
+
+## Resolve sources and publish a lock
+
+Use the same suite and architectures for both commands.
+
+```sh
+makedebpkg --resolve --suite trixie --arch amd64 example.debscript > example.resolution.toml
+makedebpkg --lock --resolution example.resolution.toml --suite trixie --arch amd64 example.debscript
+makedebpkg --locked --suite trixie --arch amd64 example.debscript
+```
+
+An ordinary build uses `example.lock` if it exists. If it is absent, sources
+are resolved dynamically. A stale lock or a target missing from a published
+lock produces an error. Specify `--no-lock` for a dynamic build. The engine
+selects the suite from `--suite`, the Debscript's `target`, the config file,
+then the host in that order. Commands that acquire sources or prepare chroots
+resolve Debian aliases such as `stable` to codenames.
+
+The resolution file holds the recipe fingerprint and resolved versions, URLs,
+commits or checksums as applicable. A verified lock records successful
+`(suite, architecture)` targets. Fields inherit from the root, root package,
+suite and suite package in that order. Within each scope an exact architecture
+overrides the `all` entry. If a target is partly selected, the engine requires
+the other build jobs before recording verification for that target.
+
+For `from = "url"`, the current download is used even with `--locked`. The
+version and checksum in a published lock describe the download actually used
+by `--lock`. Resolving a named Debian source outside a chroot requires native
+APT and the Debian archive keyring. Reading a floating `.deb` version requires
+`dpkg-deb`, and an AppImage version requires `unsquashfs` and `prlimit`.

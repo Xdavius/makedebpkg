@@ -58,7 +58,7 @@ les versions Debian reprises.
   `Packages`, y compris les recettes regroupées comme Brave et son keyring.
   Les archives nommées, les variantes par sortie, les sommes distantes
   `remote:` et les dépendances sur les versions calculées sont utilisables.
-  `rust-latest-bin` utilise Repology pour synchroniser ses six sorties.
+  `rust-latest-bin` résout ses six sorties à partir du même manifeste Rust.
 - **URL HTTPS mobile.** `from = "url"` avec `pkgver = "latest"` suit une URL
   HTTPS unique sans variable de version ni requête Repology. La première
   acquisition repose sur HTTPS. Le moteur calcule le SHA-256 pour vérifier les
@@ -224,20 +224,18 @@ montage standard. [Synchronisation OverlayFS](https://docs.kernel.org/filesystem
    Snapshot si les miroirs l’ont retirée. Vérifier le `.dsc` et ses composants
    avant extraction. Snapshot permet de retrouver les fichiers et un index
    signé de la suite établit leur appartenance à cette suite.
-2. **Suite cible.** Appliquer la priorité retenue `--suite` → `target` de la
-   recette → configuration → suite de l’hôte. Aujourd’hui, un désaccord entre
-   `--suite` et `target` produit une erreur. Retirer ce conflit et les `target`
-   redondants. Conserver `arch` et `repository.targets`, avec vérification des
-   variantes et des prérequis dans la cible résolue.
+2. **Suite cible.** Le moteur applique `--suite` → `target` de la recette →
+   configuration → suite de l’hôte. Les commandes de résolution et de build
+   utilisent le codename Debian avant de sélectionner le chroot ou le verrou.
 3. **Repology.** Étudier son déplacement vers la CI pour maintenir des versions
-   fixes. Tester le manifeste officiel `channel-rust-stable.toml` pour résoudre
-   ensemble les archives de `rust-latest-bin` et leurs empreintes.
-4. **Résolution, acquisition et persistance.** Un `.debscript` local doit
-   fonctionner seul. La résolution doit être utilisable sans écrire de
-   lockfile, télécharger deux fois le même fichier ou recalculer une empreinte
-   déjà vérifiée. Étudier `--resolve`, `--lock` et `--locked`. Le moteur lirait
-   ou générerait un verrou à la demande. La CI pourrait maintenir les verrous
-   et le catalogue, que le futur wrapper pourrait consulter.
+   fixes. `rust-latest-bin` utilise le manifeste officiel
+   `channel-rust-stable.toml` pour résoudre ensemble les six archives.
+4. **Résolution, acquisition et persistance.** `--resolve` décrit les sources
+   sans chroot. `--lock --resolution` construit depuis cette résolution et
+   écrit un verrou après réussite. Le build normal utilise le verrou local
+   quand il existe. `--locked` l’exige et `--no-lock` force la résolution
+   dynamique. Le catalogue et son automatisation sont suivis dans le dépôt
+   de recettes.
 5. **Retraits rapides.** Distinguer fraîcheur des métadonnées et présence des
    fichiers en cache. Prévoir une résolution dynamique à la demande si une URL
    versionnée disparaît entre deux passages de la CI. Une divergence avec une

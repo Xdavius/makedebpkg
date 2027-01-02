@@ -232,6 +232,8 @@ pub struct Recipe {
     pub maintainer: Vec<String>,
     #[serde(default)]
     pub repology: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_manifest: Option<String>,
     pub from: Option<String>,
     pub branch: Option<String>,
     pub tag: Option<String>,
@@ -668,6 +670,10 @@ impl Recipe {
     }
 
     pub fn load(path: &Path) -> Result<Self, RecipeError> {
+        Self::load_with_text(path).map(|(recipe, _)| recipe)
+    }
+
+    pub(crate) fn load_with_text(path: &Path) -> Result<(Self, String), RecipeError> {
         let text = std::fs::read_to_string(path).map_err(|error| RecipeError {
             path: path.into(),
             message: error.to_string(),
@@ -679,7 +685,7 @@ impl Recipe {
         })? {
             Self::check_inputs(path, &binary)?;
         }
-        Ok(recipe)
+        Ok((recipe, text))
     }
 
     fn check_inputs(path: &Path, recipe: &Self) -> Result<(), RecipeError> {
@@ -1324,12 +1330,25 @@ impl Recipe {
         }) {
             return Err(t!("recipe.revision").into());
         }
+        if let Some(url) = &self.rust_manifest {
+            if !crate::recipe_lock::valid_source(url)
+                || !url.ends_with(".toml")
+                || self.pkgver.as_deref() != Some("latest")
+                || self.kind.as_deref() != Some("binary")
+                || self.from.is_some()
+                || !self.repology.is_empty()
+            {
+                return Err(t!("artifact.rust_manifest", url = url).into_owned());
+            }
+        }
         if self.pkgver.as_deref() == Some("latest") {
             if !git && !latest_artifact && !self.apt_artifact() && !self.version_from_download() {
                 if !matches!(self.kind.as_deref(), Some("binary" | "deb" | "appimage")) {
                     return Err(t!("artifact.repology_project").into_owned());
                 }
-                crate::artifact_metadata::repology_project(self)?;
+                if self.rust_manifest.is_none() {
+                    crate::artifact_metadata::repology_project(self)?;
+                }
             }
         } else if self
             .pkgver

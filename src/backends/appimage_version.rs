@@ -65,21 +65,39 @@ pub(crate) fn resolve(
     directory: &str,
     artifact: &Path,
 ) -> Result<String, String> {
-    let mut header = [0; 64];
-    File::open(artifact)
-        .and_then(|mut f| f.read_exact(&mut header))
-        .map_err(|e| e.to_string())?;
-    let pos = offset(&header).ok_or_else(|| t!("artifact.appimage_header").into_owned())?;
+    let pos = artifact_offset(artifact)?;
     // The acquired copy can inherit mode 0600 from the download cache.
     crate::engine::checked(
         crate::engine::target(root, "/usr/bin/chown")
             .args([uid, &format!("{directory}/artifact.input")]),
     )?;
+    let mut command = crate::engine::unprivileged(root, uid, directory, directory, "prlimit");
+    read_version(&mut command, pos, Path::new("artifact.input"))
+}
+
+pub(crate) fn resolve_native(artifact: &Path) -> Result<String, String> {
+    let pos = artifact_offset(artifact)?;
+    read_version(&mut std::process::Command::new("prlimit"), pos, artifact)
+}
+
+fn artifact_offset(artifact: &Path) -> Result<u64, String> {
+    let mut header = [0; 64];
+    File::open(artifact)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .map_err(|e| e.to_string())?;
+    offset(&header).ok_or_else(|| t!("artifact.appimage_header").into_owned())
+}
+
+fn read_version(
+    command: &mut std::process::Command,
+    pos: u64,
+    artifact: &Path,
+) -> Result<String, String> {
     // Bound untrusted decompressed metadata and keep it outside the build tree.
     let mut output = tempfile::tempfile().map_err(|e| e.to_string())?;
     let fd = output.try_clone().map_err(|e| e.to_string())?;
     crate::engine::checked(
-        crate::engine::unprivileged(root, uid, directory, directory, "prlimit")
+        command
             .args([
                 "--fsize=1048576",
                 "--",
@@ -87,9 +105,9 @@ pub(crate) fn resolve(
                 "-cat",
                 "-offset",
                 &pos.to_string(),
-                "artifact.input",
-                "*.desktop",
             ])
+            .arg(artifact)
+            .arg("*.desktop")
             .stdout(fd),
     )
     .map_err(|_| invalid())?;

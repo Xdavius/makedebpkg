@@ -8,11 +8,13 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use crate::build_locks::Mode as LockMode;
 use crate::config::Config;
 
 #[derive(PartialEq)]
 enum Mode {
     Build,
+    Resolve,
     Validate,
     Plan,
     CheckChroots,
@@ -26,11 +28,40 @@ struct Options {
     config_path: Option<PathBuf>,
     output: PathBuf,
     print0: bool,
+    lock_mode: LockMode,
 }
 
 pub fn run(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
     crate::i18n::initialize();
     let arguments: Vec<_> = arguments.into_iter().collect();
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "--recipe-sha256")
+    {
+        if arguments.len() != 2 {
+            eprintln!("{}", t!("cli.recipe_hash_usage"));
+            return ExitCode::from(2);
+        }
+        let path = PathBuf::from(&arguments[1]);
+        let result = crate::debscript::Recipe::load_with_text(&path)
+            .map_err(|error| error.message)
+            .and_then(|(recipe, text)| {
+                if recipe.is_translated() {
+                    return Err(t!("lock.native_only").into_owned());
+                }
+                crate::recipe_lock::recipe_sha256(&path, &recipe, &text)
+            });
+        return match result {
+            Ok(value) => {
+                println!("{value}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{}: {error}", path.display());
+                ExitCode::FAILURE
+            }
+        };
+    }
     if arguments.first().is_some_and(|argument| {
         argument == "--shell-metadata" || argument == "--candidate-row" || argument == "--metadata"
     }) {
@@ -154,6 +185,7 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
         config_path,
         output,
         print0,
+        lock_mode,
     } = match parse(arguments) {
         Ok(options) => options,
         Err(error) => {
@@ -166,12 +198,42 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
             eprintln!("makedebpkg: {error}");
             return ExitCode::FAILURE;
         }
-        return match crate::planner::Plan::prepare(&paths, &config) {
+        if (mode == Mode::Resolve || matches!(&lock_mode, LockMode::Write(_)))
+            && config.selected_packages.is_empty()
+            && config.selected_optional_groups.is_empty()
+        {
+            match crate::debscript::Recipe::load(&paths[0]) {
+                Ok(recipe) if recipe.split_builds() && !recipe.optional_names().is_empty() => {
+                    config.selected_packages = recipe.binary_names();
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let plan = if mode == Mode::Plan {
+            crate::planner::Plan::prepare(&paths, &config)
+        } else {
+            crate::planner::Plan::prepare_resolving_suites(&paths, &config)
+        };
+        return match plan {
             Ok(plan) => {
                 let result = match mode {
                     Mode::Build => Some(
-                        crate::engine::run(&plan, &config, &output)
-                            .and_then(|paths| crate::output::print_paths(&paths, print0)),
+                        crate::engine::run_locked(
+                            &plan,
+                            &config,
+                            &output,
+                            &lock_mode,
+                            paths.first().map(PathBuf::as_path),
+                        )
+                        .and_then(|paths| crate::output::print_paths(&paths, print0)),
+                    ),
+                    Mode::Resolve => Some(
+                        crate::build_locks::resolve(&plan, &config, &paths[0])
+                            .map(|resolution| print!("{resolution}")),
                     ),
                     Mode::CheckChroots => Some(
                         crate::chroot::check_plan(&plan, &config)
@@ -181,7 +243,9 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
                     Mode::Plan | Mode::Validate => None,
                 };
                 if let Some(result) = result {
-                    crate::chroot::archives::maintain(&config);
+                    if mode != Mode::Resolve {
+                        crate::chroot::archives::maintain(&config);
+                    }
                     return match result {
                         Ok(()) => ExitCode::SUCCESS,
                         Err(error) => {
@@ -238,8 +302,11 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
     }
     let mut failed = false;
     for path in paths {
-        match crate::debscript::Recipe::load(&path) {
-            Ok(_) => println!("{}", t!("cli.valid", path = path.display())),
+        let result = crate::debscript::Recipe::load_with_text(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|(recipe, text)| crate::recipe_lock::validate_sidecar(&path, &recipe, &text));
+        match result {
+            Ok(()) => println!("{}", t!("cli.valid", path = path.display())),
             Err(error) => {
                 eprintln!("{error}");
                 failed = true;
@@ -262,16 +329,21 @@ fn parse(arguments: Vec<OsString>) -> Result<Options, String> {
     let mut literal = false;
     let mut output = None;
     let mut print0 = false;
+    let mut lock_mode = None;
+    let mut resolution = None;
     while let Some(argument) = arguments.next() {
         if !literal && argument == "--" {
             literal = true;
         } else if !literal
             && (argument == "--validate"
+                || argument == "--resolve"
                 || argument == "--plan"
                 || argument == "--check-chroots"
                 || argument == "--prepare-bases")
         {
-            let selected = if argument == "--check-chroots" {
+            let selected = if argument == "--resolve" {
+                Mode::Resolve
+            } else if argument == "--check-chroots" {
                 Mode::CheckChroots
             } else if argument == "--prepare-bases" {
                 Mode::PrepareBases
@@ -282,6 +354,26 @@ fn parse(arguments: Vec<OsString>) -> Result<Options, String> {
             };
             if mode.replace(selected).is_some() {
                 return Err(t!("cli.mode").into());
+            }
+        } else if !literal && matches!(argument.to_str(), Some("--lock" | "--locked" | "--no-lock"))
+        {
+            let selected = if argument == "--lock" {
+                LockMode::Write(None)
+            } else if argument == "--locked" {
+                LockMode::Required
+            } else {
+                LockMode::Ignore
+            };
+            if lock_mode.replace(selected).is_some() {
+                return Err(t!("lock.mode").into_owned());
+            }
+        } else if !literal && argument == "--resolution" {
+            let value = arguments
+                .next()
+                .filter(|value| !value.is_empty() && !value.to_string_lossy().starts_with('-'))
+                .ok_or_else(|| t!("cli.path_value").into_owned())?;
+            if resolution.replace(PathBuf::from(value)).is_some() {
+                return Err(t!("lock.mode").into_owned());
             }
         } else if !literal && (argument == "--suite" || argument == "--arch") {
             let value = arguments
@@ -375,8 +467,17 @@ fn parse(arguments: Vec<OsString>) -> Result<Options, String> {
         }
     }
     let mode = mode.unwrap_or(Mode::Build);
+    let lock_mode = match (lock_mode, resolution) {
+        (Some(LockMode::Write(_)), input) if mode == Mode::Build => LockMode::Write(input),
+        (Some(mode_option), None) if mode == Mode::Build => mode_option,
+        (None, None) => LockMode::Auto,
+        _ => return Err(t!("lock.mode").into_owned()),
+    };
     if paths.is_empty() {
         return Err(t!("cli.recipe_required").into());
+    }
+    if (mode == Mode::Resolve || matches!(&lock_mode, LockMode::Write(_))) && paths.len() != 1 {
+        return Err(t!("lock.one_recipe").into_owned());
     }
     if mode == Mode::Validate
         && (config.suite.is_some()
@@ -407,6 +508,7 @@ fn parse(arguments: Vec<OsString>) -> Result<Options, String> {
         config_path,
         output: output.unwrap_or_else(|| PathBuf::from("packages")),
         print0,
+        lock_mode,
     })
 }
 
@@ -416,14 +518,16 @@ fn print_help() -> ExitCode {
         "makedebpkg {}\n\n{}",
         env!("CARGO_PKG_VERSION"),
         format_args!(
-            "{}\n\n{}\n{}\n\n{}\n\n{}\n{}\n\n{}",
+            "{}\n\n{}\n{}\n\n{}\n\n{}\n{}\n\n{}\n{}\n\n{}",
             t!("cli.help"),
             t!("cli.package_help"),
             t!("cli.optional_help"),
             t!("cli.cache_help"),
             t!("cli.session_help"),
             t!("cli.base_help"),
-            t!("cli.hash_usage")
+            t!("cli.hash_usage"),
+            t!("cli.recipe_hash_usage"),
+            t!("lock.help")
         )
     );
     let formats = crate::translator::available_formats();

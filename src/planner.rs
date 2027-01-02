@@ -122,6 +122,21 @@ pub struct Plan {
 
 impl Plan {
     pub fn prepare(paths: &[PathBuf], config: &Config) -> Result<Self, String> {
+        Self::prepare_inner(paths, config, false)
+    }
+
+    pub(crate) fn prepare_resolving_suites(
+        paths: &[PathBuf],
+        config: &Config,
+    ) -> Result<Self, String> {
+        Self::prepare_inner(paths, config, true)
+    }
+
+    fn prepare_inner(
+        paths: &[PathBuf],
+        config: &Config,
+        resolve_aliases: bool,
+    ) -> Result<Self, String> {
         if paths.is_empty() {
             return Err(t!("plan.recipe_required").into());
         }
@@ -156,6 +171,7 @@ impl Plan {
         let mut seen = BTreeSet::new();
         let paths = ordered_paths(paths)?;
         let repositories = repository_profiles(&paths)?;
+        let mut suite_aliases = BTreeMap::<String, String>::new();
         for path in &paths {
             let canonical = std::fs::canonicalize(path)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -166,7 +182,21 @@ impl Plan {
             let text = std::fs::read_to_string(&canonical)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             let recipe = Recipe::parse(path, &text).map_err(|e| e.to_string())?;
-            let suite = resolve_suite(path, &recipe, config)?;
+            let mut suite = resolve_suite(&recipe, config)?;
+            if resolve_aliases
+                && matches!(
+                    suite.as_str(),
+                    "stable" | "testing" | "oldstable" | "oldoldstable" | "unstable"
+                )
+            {
+                suite = match suite_aliases.entry(suite) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let codename = resolve_suite_alias(entry.key(), config)?;
+                        entry.insert(codename).clone()
+                    }
+                };
+            }
             for architecture in &architectures {
                 let matches_arch = |candidate: &Recipe| {
                     candidate.arch.is_empty()
@@ -394,6 +424,31 @@ impl Plan {
     }
 }
 
+fn resolve_suite_alias(suite: &str, config: &Config) -> Result<String, String> {
+    let cache = crate::cache::Cache::new(
+        config
+            .cache_dir
+            .clone()
+            .ok_or_else(|| t!("config.cache_missing").into_owned())?,
+    );
+    let url = format!("https://deb.debian.org/debian/dists/{suite}/Release");
+    crate::artifact_metadata::cached_value(
+        &cache,
+        &config.cache_policy()?,
+        &format!("debian-release-codename:{suite}"),
+        crate::recipe_lock::concrete_suite,
+        || {
+            let bytes = crate::artifact_metadata::fetch_https(&url)?;
+            let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+            text.lines()
+                .find_map(|line| line.strip_prefix("Codename:").map(str::trim))
+                .filter(|value| crate::recipe_lock::concrete_suite(value))
+                .map(String::from)
+                .ok_or_else(|| t!("plan.suite").into_owned())
+        },
+    )
+}
+
 fn retain_requested_jobs(jobs: &mut Vec<Job>, config: &Config) -> Result<(), String> {
     if !jobs
         .iter()
@@ -564,22 +619,12 @@ fn ordered_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     Ok(ordered)
 }
 
-fn resolve_suite(path: &Path, recipe: &Recipe, config: &Config) -> Result<String, String> {
-    let target = recipe.target.as_deref().filter(|target| *target != "all");
-    match (target, config.suite.as_deref()) {
-        (Some(target), Some(suite)) if target != suite => Err(t!(
-            "plan.target_conflict",
-            path = path.display(),
-            target = target,
-            suite = suite
-        )
-        .into_owned()),
-        (Some(target), _) => Ok(target.into()),
-        (None, Some(suite)) => Ok(suite.into()),
-        (None, None) => config
-            .default_suite
-            .clone()
-            .map(Ok)
-            .unwrap_or_else(config::native_suite),
-    }
+fn resolve_suite(recipe: &Recipe, config: &Config) -> Result<String, String> {
+    config
+        .suite
+        .as_ref()
+        .or_else(|| recipe.target.as_ref().filter(|target| *target != "all"))
+        .or(config.default_suite.as_ref())
+        .cloned()
+        .map_or_else(config::native_suite, Ok)
 }

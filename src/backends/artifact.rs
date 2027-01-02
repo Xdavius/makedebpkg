@@ -395,6 +395,13 @@ fn acquire_source(
     dest: &Path,
     policy: &crate::cache::CachePolicy,
 ) -> Result<(), String> {
+    if let Some(input) = inputs
+        .iter()
+        .find(|input| input.field == "resolved_artifact" && input.declared == source)
+    {
+        fs::copy(bundle.join(&input.snapshot), dest).map_err(|error| error.to_string())?;
+        return crate::sources::verify_file_sha256(dest, checksum.unwrap_or(&input.sha256));
+    }
     if source.starts_with("https://") {
         acquire_remote(
             &root.join("sources-cache"),
@@ -427,6 +434,73 @@ fn acquire_source(
     Ok(())
 }
 
+pub(crate) fn acquire_native(
+    cache: &crate::cache::Cache,
+    source: &str,
+    checksum: &str,
+    dest: &Path,
+    policy: &crate::cache::CachePolicy,
+) -> Result<(), String> {
+    acquire_remote(
+        &cache.root().join("resolved-artifacts"),
+        source,
+        checksum,
+        dest,
+        policy,
+        |path| crate::sources_debian::download_native(source, path),
+    )
+}
+
+pub(crate) fn stage_native_cache(
+    cache: &crate::cache::Cache,
+    source: &str,
+    sha256: &str,
+    destination: &Path,
+) -> Result<bool, String> {
+    let cache = cache.root().join("resolved-artifacts");
+    for key in [artifact_key(source, sha256), artifact_key(source, "skip")] {
+        let cached = cache.join(key).join("source");
+        if crate::sources::verify_file_sha256(&cached, sha256).is_ok() {
+            fs::copy(&cached, destination).map_err(|error| error.to_string())?;
+            crate::sources::verify_file_sha256(destination, sha256)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn artifact_key(source: &str, checksum: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if checksum == "skip" {
+        format!("artifact-url-{:x}", Sha256::digest(source.as_bytes()))
+    } else {
+        format!("artifact-{}", checksum.to_ascii_lowercase())
+    }
+}
+
+pub(crate) fn native_deb_version(
+    path: &Path,
+    recipe: &Recipe,
+    arch: &str,
+) -> Result<String, String> {
+    let output = crate::process::output(
+        std::process::Command::new("dpkg-deb")
+            .arg("--field")
+            .arg(path)
+            .args(["Package", "Version", "Architecture"])
+            .env("LC_ALL", "C"),
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "{}: {}",
+            t!("artifact.deb_metadata"),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?;
+    deb_version(text, recipe, arch)
+}
+
 /// A mutable URL has a TTL and a recorded digest; a pinned artifact remains
 /// content-addressed and can be reused indefinitely after verification.
 fn acquire_remote(
@@ -437,14 +511,9 @@ fn acquire_remote(
     policy: &crate::cache::CachePolicy,
     download: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    use sha2::{Digest, Sha256};
     let mutable = checksum == "skip";
     let expected = checksum.to_ascii_lowercase();
-    let key = if mutable {
-        format!("artifact-url-{:x}", Sha256::digest(source.as_bytes()))
-    } else {
-        format!("artifact-{expected}")
-    };
+    let key = artifact_key(source, checksum);
     let cache = cache_root.join(key);
     fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
     let cached = cache.join("source");

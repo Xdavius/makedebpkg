@@ -5,6 +5,7 @@
 mod apt_artifact;
 mod artifact_metadata;
 pub mod backends;
+mod build_locks;
 pub mod cache;
 pub mod checksums;
 pub mod chroot;
@@ -20,8 +21,10 @@ pub mod parallelism;
 pub mod patches;
 pub mod planner;
 pub mod process;
+mod recipe_lock;
 pub mod releases;
 pub mod repository;
+mod source_resolution;
 pub mod sources;
 pub mod sources_debian;
 mod target_worker;

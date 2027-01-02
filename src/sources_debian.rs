@@ -23,6 +23,17 @@ pub fn acquire_cached(
     inputs: &[InputRecord],
     policy: &crate::cache::CachePolicy,
 ) -> Result<PathBuf, String> {
+    acquire_with_pin(root, directory, recipe, inputs, policy, None)
+}
+
+pub(crate) fn acquire_with_pin(
+    root: &Path,
+    directory: &str,
+    recipe: &Recipe,
+    inputs: &[InputRecord],
+    policy: &crate::cache::CachePolicy,
+    pin: Option<&crate::recipe_lock::Pin>,
+) -> Result<PathBuf, String> {
     use sha2::{Digest, Sha256};
     let identity = format!(
         "{}\n{}\n{}",
@@ -59,6 +70,7 @@ pub fn acquire_cached(
                 digest == expected && pinned.is_none_or(|pin| digest.eq_ignore_ascii_case(pin))
             }) {
                 let text = fs::read_to_string(&descriptor).map_err(|e| e.to_string())?;
+                verify_pin(&text, pin)?;
                 let components = components(&text)?;
                 let valid = components.iter().all(|component| {
                     fs::metadata(cache_root.join(&component.file))
@@ -82,7 +94,7 @@ pub fn acquire_cached(
         }
     }
     let started = std::time::SystemTime::now();
-    let acquired = acquire(root, directory, recipe, inputs)?;
+    let acquired = acquire_inner(root, directory, recipe, inputs, pin)?;
     if let Some(expected) = recipe.sha256.as_deref() {
         crate::sources::verify_file_sha256(&acquired, expected)?;
     }
@@ -247,17 +259,60 @@ pub(crate) fn download(root: &Path, uri: &str, path: &str) -> Result<(), String>
     ]))
 }
 
+pub(crate) fn download_native(uri: &str, path: &Path) -> Result<(), String> {
+    if !crate::recipe_lock::valid_source(uri) {
+        return Err(t!("debian.https").into_owned());
+    }
+    crate::engine::checked(
+        std::process::Command::new("curl")
+            .args([
+                "--disable",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "300",
+                "--output",
+            ])
+            .arg(path)
+            .arg("--")
+            .arg(uri),
+    )
+}
+
 pub fn acquire(
     root: &Path,
     directory: &str,
     recipe: &Recipe,
     inputs: &[InputRecord],
 ) -> Result<PathBuf, String> {
+    acquire_inner(root, directory, recipe, inputs, None)
+}
+
+fn acquire_inner(
+    root: &Path,
+    directory: &str,
+    recipe: &Recipe,
+    inputs: &[InputRecord],
+    pin: Option<&crate::recipe_lock::Pin>,
+) -> Result<PathBuf, String> {
     let target = root.join(directory.trim_start_matches('/'));
     fs::create_dir_all(&target).map_err(|e| e.to_string())?;
     let descriptor = if recipe.source.ends_with(".dsc") {
         let path = target.join("input.dsc");
-        if recipe.source.starts_with("https://") {
+        if let Some(input) = inputs
+            .iter()
+            .find(|input| input.field == "resolved_descriptor")
+        {
+            crate::output::snapshot(&target.join(&input.snapshot), &path)?;
+        } else if recipe.source.starts_with("https://") {
             if recipe.sha256.is_none() {
                 return Err(t!("debian.remote_hash").into_owned());
             }
@@ -321,6 +376,7 @@ pub fn acquire(
         descriptors[0].clone()
     };
     let text = fs::read_to_string(&descriptor).map_err(|e| e.to_string())?;
+    verify_pin(&text, pin)?;
     let descriptor_fields = fields(&text)?;
     let source = descriptor_fields
         .get("Source")
@@ -340,6 +396,11 @@ pub fn acquire(
                         == Some(std::ffi::OsStr::new(&component.file))
             }) {
                 crate::output::snapshot(&target.join(&input.snapshot), &file)?;
+            } else if let Some(url) = pin
+                .and_then(|pin| pin.sources.get(&component.file))
+                .and_then(|input| input.source.as_deref())
+            {
+                download(root, url, &format!("{directory}/{}", component.file))?;
             } else {
                 let base = if recipe.source.starts_with("https://") {
                     recipe
@@ -390,6 +451,199 @@ pub fn acquire(
         crate::sources::verify_file_sha256(&file, &component.sha256)?;
     }
     Ok(descriptor)
+}
+
+fn verify_pin(text: &str, pin: Option<&crate::recipe_lock::Pin>) -> Result<(), String> {
+    let Some(pin) = pin else { return Ok(()) };
+    if fields(text)?.get("Version") != pin.pkgver.as_ref() {
+        return Err(t!("lock.field", field = "pkgver").into_owned());
+    }
+    let components = components(text)?;
+    if pin.sources.len() != components.len()
+        || components.iter().any(|component| {
+            !pin.sources
+                .get(&component.file)
+                .and_then(|source| source.sha256.as_deref())
+                .is_some_and(|sha256| sha256.eq_ignore_ascii_case(&component.sha256))
+        })
+    {
+        return Err(t!("lock.field", field = "sources").into_owned());
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_native(
+    path: &Path,
+    recipe: &Recipe,
+    directory: &Path,
+    cache: &crate::cache::Cache,
+) -> Result<crate::recipe_lock::Pin, String> {
+    use crate::recipe_lock::Pin;
+    fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let (descriptor, source) = if recipe.source.ends_with(".dsc") {
+        if recipe.source.starts_with("https://") {
+            let descriptor = directory.join("input.dsc");
+            download_native(&recipe.source, &descriptor)?;
+            (descriptor, Some(recipe.source.clone()))
+        } else {
+            (
+                path.parent().expect("recipe parent").join(&recipe.source),
+                None,
+            )
+        }
+    } else {
+        resolve_named_native(recipe, directory)?
+    };
+    if let Some(expected) = &recipe.sha256 {
+        crate::sources::verify_file_sha256(&descriptor, expected)?;
+    }
+    let text = fs::read_to_string(&descriptor).map_err(|error| error.to_string())?;
+    let version = fields(&text)?
+        .remove("Version")
+        .filter(|version| crate::dependencies::valid_version(version))
+        .ok_or_else(|| t!("debian.descriptor").into_owned())?;
+    let base = source
+        .as_deref()
+        .and_then(|url| url.rsplit_once('/'))
+        .map(|(base, _)| base);
+    let sources = components(&text)?
+        .into_iter()
+        .map(|component| {
+            let url = base.map(|base| format!("{base}/{}", component.file));
+            (
+                component.file,
+                Pin {
+                    source: url,
+                    sha256: Some(component.sha256),
+                    ..Pin::default()
+                },
+            )
+        })
+        .collect();
+    let sha256 = crate::output::digest(&descriptor)?;
+    if source.is_some() {
+        let store = cache.root().join("resolved-descriptors");
+        fs::create_dir_all(&store).map_err(|error| error.to_string())?;
+        atomic_copy(&descriptor, &store.join(&sha256))?;
+    }
+    Ok(Pin {
+        pkgver: Some(version),
+        sha256: Some(sha256),
+        source,
+        sources,
+        ..Pin::default()
+    })
+}
+
+pub(crate) fn stage_native_descriptor(
+    cache: &crate::cache::Cache,
+    recipe: &Recipe,
+    directory: &Path,
+    inputs: &mut Vec<InputRecord>,
+) -> Result<(), String> {
+    let Some(sha256) = recipe
+        .sha256
+        .as_ref()
+        .filter(|sha| crate::artifact_metadata::digest(sha))
+        .filter(|_| recipe.source.starts_with("https://"))
+    else {
+        return Ok(());
+    };
+    let cache = cache
+        .root()
+        .join("resolved-descriptors")
+        .join(sha256.to_ascii_lowercase());
+    if crate::sources::verify_file_sha256(&cache, sha256).is_ok() {
+        let snapshot = PathBuf::from("inputs/resolved-descriptor");
+        let file = directory.join(&snapshot);
+        crate::output::snapshot(&cache, &file)?;
+        crate::sources::verify_file_sha256(&file, sha256)?;
+        inputs.push(InputRecord {
+            field: "resolved_descriptor".into(),
+            declared: recipe.source.clone(),
+            snapshot,
+            sha256: sha256.clone(),
+            mode: 0o644,
+        });
+    }
+    Ok(())
+}
+
+fn resolve_named_native(
+    recipe: &Recipe,
+    directory: &Path,
+) -> Result<(PathBuf, Option<String>), String> {
+    use std::process::{Command, Stdio};
+    let suite = recipe
+        .from
+        .as_deref()
+        .filter(|suite| crate::config::valid_target(suite))
+        .ok_or_else(|| t!("debian.descriptor").into_owned())?;
+    let list = directory.join("source.list");
+    let lists = directory.join("lists");
+    fs::write(&list, format!("deb-src [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian {suite} main contrib non-free non-free-firmware\n"))
+        .map_err(|error| error.to_string())?;
+    fs::create_dir_all(lists.join("partial")).map_err(|error| error.to_string())?;
+    let command = || {
+        let mut command = Command::new("apt-get");
+        command
+            .current_dir(directory)
+            .env("LC_ALL", "C")
+            .args([
+                "-o",
+                "Dir::Etc::parts=-",
+                "-o",
+                "Dir::Etc::main=/dev/null",
+                "-o",
+                "Dir::Etc::sourceparts=-",
+                "-o",
+                "APT::Update::Error-Mode=any",
+                "-o",
+                "Dir::Cache::pkgcache=",
+                "-o",
+                "Dir::Cache::srcpkgcache=",
+            ])
+            .arg("-o")
+            .arg(format!("Dir::Etc::sourcelist={}", list.display()))
+            .arg("-o")
+            .arg(format!("Dir::State::lists={}", lists.display()));
+        command
+    };
+    crate::engine::checked(
+        command()
+            .arg("update")
+            .stdout(Stdio::from(std::io::stderr())),
+    )?;
+    let selector = format!("{}/{suite}", recipe.source);
+    let flags = ["--dsc-only", "--download-only", "--only-source"];
+    let output =
+        crate::process::output(
+            command()
+                .args(flags)
+                .args(["--print-uris", "source", &selector]),
+        )?;
+    let (url, filename) = if output.status.success() {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| {
+                let (origin, rest) = line.strip_prefix('\'')?.split_once("' ")?;
+                let filename = rest.split_whitespace().next()?;
+                (crate::recipe_lock::valid_source(origin)
+                    && safe_filename(filename)
+                    && filename.ends_with(".dsc"))
+                .then(|| (origin.to_owned(), filename.to_owned()))
+            })
+    } else {
+        None
+    }
+    .ok_or_else(|| t!("debian.descriptor").into_owned())?;
+    crate::engine::checked(
+        command()
+            .args(flags)
+            .args(["source", &selector])
+            .stdout(Stdio::from(std::io::stderr())),
+    )?;
+    Ok((directory.join(filename), Some(url)))
 }
 
 pub fn adapt(

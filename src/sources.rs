@@ -400,12 +400,31 @@ impl GitSource {
                 .is_ok_and(|commit| commit.eq_ignore_ascii_case(value)),
             _ => true,
         };
-        let refresh = cached.is_err()
-            || !fixed_commit_matches
-            || cached_reference.is_none()
-            || cache.status_at(&metadata_key, policy, SystemTime::now())?
-                != crate::cache::Status::Fresh;
-        let reference = if refresh {
+        let cached_object = match &self.reference {
+            GitReference::Commit(commit) if !policy.force_refresh => {
+                resolve_commit(&repository, commit)
+                    .ok()
+                    .filter(|resolved| resolved.eq_ignore_ascii_case(commit))
+            }
+            _ => None,
+        };
+        let refresh = cached_object.is_none()
+            && (cached.is_err()
+                || !fixed_commit_matches
+                || cached_reference.is_none()
+                || cache.status_at(&metadata_key, policy, SystemTime::now())?
+                    != crate::cache::Status::Fresh);
+        let reference = if let Some(commit) = cached_object {
+            run_git(
+                Some(&repository),
+                &[
+                    "update-ref".into(),
+                    cache_ref.clone().into(),
+                    commit.clone().into(),
+                ],
+            )?;
+            commit
+        } else if refresh {
             let reference = self.resolve_reference(&remote, latest)?;
             run_git(
                 Some(&repository),
@@ -700,7 +719,7 @@ impl GitSource {
         policy: &crate::cache::CachePolicy,
         destination: &Path,
     ) -> Result<PreparedRecipe, String> {
-        self.prepare_recipe_inner(recipe_path, cache, policy, destination, None)
+        self.prepare_recipe_inner(recipe_path, cache, policy, destination, None, None)
             .map_err(|message| format!("{}: {message}", recipe_path.display()))
     }
 
@@ -713,12 +732,34 @@ impl GitSource {
         recipe: &Recipe,
         target: (&str, &str),
     ) -> Result<PreparedRecipe, String> {
+        self.prepare_recipe_locked(
+            recipe_path,
+            cache,
+            policy,
+            destination,
+            recipe,
+            target,
+            None,
+        )
+    }
+
+    pub(crate) fn prepare_recipe_locked(
+        &self,
+        recipe_path: &Path,
+        cache: &crate::cache::Cache,
+        policy: &crate::cache::CachePolicy,
+        destination: &Path,
+        recipe: &Recipe,
+        target: (&str, &str),
+        pin: Option<&crate::recipe_lock::Pin>,
+    ) -> Result<PreparedRecipe, String> {
         self.prepare_recipe_inner(
             recipe_path,
             cache,
             policy,
             destination,
             Some((recipe, target)),
+            pin,
         )
         .map_err(|message| format!("{}: {message}", recipe_path.display()))
     }
@@ -732,6 +773,7 @@ impl GitSource {
         policy: &crate::cache::CachePolicy,
         destination: &Path,
         planned: Option<(&Recipe, (&str, &str))>,
+        pin: Option<&crate::recipe_lock::Pin>,
     ) -> Result<PreparedRecipe, String> {
         use sha2::{Digest, Sha256};
         use std::io::Write;
@@ -803,9 +845,25 @@ impl GitSource {
         recipe_snapshot
             .write_all(text.as_bytes())
             .map_err(|error| error.to_string())?;
-        let mut source = self.prepare(cache, policy, &staging.path().join("source"))?;
+        if pin.is_some_and(|pin| pin.git_sources.len() != recipe.git_sources.len()) {
+            return Err(t!("lock.field", field = "git_sources").into_owned());
+        }
+        let mut source = self.prepare_pinned(
+            cache,
+            policy,
+            &staging.path().join("source"),
+            pin,
+            recipe.sha256.as_deref(),
+        )?;
         let source_sha256 = git_source_sha256(&source.directory, &source.commit)?;
-        if let Some(expected) = recipe.sha256.as_deref().filter(|value| *value != "skip") {
+        for expected in [
+            recipe.sha256.as_deref(),
+            pin.and_then(|pin| pin.sha256.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|value| *value != "skip")
+        {
             if !source_sha256.eq_ignore_ascii_case(expected) {
                 return Err(t!(
                     "source.sha_mismatch",
@@ -827,13 +885,33 @@ impl GitSource {
             std::fs::create_dir(&directory)
                 .map_err(|error| format!("{}: {error}", directory.display()))?;
             for (name, input) in &recipe.git_sources {
+                let extra_pin = pin
+                    .map(|pin| {
+                        pin.git_sources.get(name).ok_or_else(|| {
+                            t!("lock.field", field = format!("git_sources.{name}")).into_owned()
+                        })
+                    })
+                    .transpose()?;
                 let extra = Self {
                     remote: self.remote.clone(),
                     reference: input.reference()?,
                 }
-                .prepare(cache, policy, &directory.join(name))?;
+                .prepare_pinned(
+                    cache,
+                    policy,
+                    &directory.join(name),
+                    extra_pin,
+                    input.sha256.as_deref(),
+                )?;
                 let sha256 = git_source_sha256(&extra.directory, &extra.commit)?;
-                if let Some(expected) = input.sha256.as_deref().filter(|value| *value != "skip") {
+                for expected in [
+                    input.sha256.as_deref(),
+                    extra_pin.and_then(|pin| pin.sha256.as_deref()),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|value| *value != "skip")
+                {
                     if !sha256.eq_ignore_ascii_case(expected) {
                         let message =
                             t!("source.sha_mismatch", expected = expected, actual = &sha256);
@@ -906,6 +984,49 @@ impl GitSource {
             git_sources: provenance.git_sources,
         })
     }
+
+    fn prepare_pinned(
+        &self,
+        cache: &crate::cache::Cache,
+        policy: &crate::cache::CachePolicy,
+        destination: &Path,
+        pin: Option<&crate::recipe_lock::Pin>,
+        declared_sha256: Option<&str>,
+    ) -> Result<PreparedGit, String> {
+        let Some(pin) = pin else {
+            return self.prepare(cache, policy, destination);
+        };
+        if !pin
+            .sha256
+            .as_deref()
+            .or(declared_sha256)
+            .is_some_and(crate::artifact_metadata::digest)
+        {
+            return Err(t!("lock.field", field = "sha256").into_owned());
+        }
+        let commit = pin
+            .commit
+            .as_deref()
+            .filter(|commit| is_commit(commit))
+            .ok_or_else(|| t!("lock.field", field = "commit").into_owned())?;
+        if matches!(&self.reference, GitReference::Commit(expected) if !expected.eq_ignore_ascii_case(commit))
+        {
+            return Err(t!("git.recipe_mismatch").into_owned());
+        }
+        let policy = crate::cache::CachePolicy {
+            force_refresh: false,
+            ..policy.clone()
+        };
+        let mut source = Self {
+            remote: self.remote.clone(),
+            reference: GitReference::Commit(commit.to_ascii_lowercase()),
+        }
+        .prepare(cache, &policy, destination)?;
+        if let Some(reference) = &pin.reference {
+            source.reference = reference.clone();
+        }
+        Ok(source)
+    }
 }
 
 pub(crate) fn snapshot_input(
@@ -914,10 +1035,25 @@ pub(crate) fn snapshot_input(
     input: &LocalInput,
     destination: &Path,
 ) -> Result<(String, u32), String> {
-    use rustix::fs::{Mode, OFlags, openat};
-    use sha2::{Digest, Sha256};
-    use std::io::{Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
+
+    let (reader, mode) = open_local_input(directory, directory_fd, input)?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination)
+        .map_err(|error| error.to_string())?;
+    Ok((digest_local_input(reader, &mut output)?, mode))
+}
+
+pub(crate) fn open_local_input(
+    directory: &Path,
+    directory_fd: &std::fs::File,
+    input: &LocalInput,
+) -> Result<(std::fs::File, u32), String> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::os::unix::fs::PermissionsExt;
 
     // Resolve permitted links, then reopen the resolved path by directory FDs
     // without following replacement symlinks in any component.
@@ -975,7 +1111,7 @@ pub(crate) fn snapshot_input(
         )
         .into_owned()
     })?;
-    let mut reader = std::fs::File::from(fd);
+    let reader = std::fs::File::from(fd);
     let metadata = reader.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() {
         return Err(t!(
@@ -985,12 +1121,16 @@ pub(crate) fn snapshot_input(
         )
         .into_owned());
     }
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(destination)
-        .map_err(|error| error.to_string())?;
+    Ok((reader, metadata.permissions().mode() & 0o777))
+}
+
+pub(crate) fn digest_local_input(
+    mut reader: std::fs::File,
+    mut output: impl std::io::Write,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 65536];
     loop {
@@ -1005,10 +1145,7 @@ pub(crate) fn snapshot_input(
             .map_err(|error| error.to_string())?;
         hasher.update(&buffer[..count]);
     }
-    Ok((
-        format!("{:x}", hasher.finalize()),
-        std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o777,
-    ))
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 pub fn is_commit(value: &str) -> bool {

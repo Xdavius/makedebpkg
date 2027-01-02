@@ -13,6 +13,55 @@ use sha2::{Digest, Sha256};
 use crate::dependencies::Relation;
 use crate::sources::{PreparedRecipe, run_git};
 
+pub(crate) fn git_upstream_version(prepared: &PreparedRecipe) -> Result<String, String> {
+    let output = run_git(
+        Some(&prepared.source.directory),
+        &[
+            "show".into(),
+            "--no-patch".into(),
+            "--format=%ct".into(),
+            prepared.source.commit.clone().into(),
+            "--".into(),
+        ],
+    )?;
+    let timestamp = std::str::from_utf8(&output)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .ok_or_else(|| t!("packaging.date").into_owned())?;
+    Ok(upstream_version(prepared, timestamp))
+}
+
+fn upstream_version(prepared: &PreparedRecipe, timestamp: u64) -> String {
+    let recipe = &prepared.recipe;
+    let commit = &prepared.source.commit;
+    recipe
+        .fixed_pkgver()
+        .map(String::from)
+        .or_else(|| {
+            if !prepared.git_sources.is_empty() {
+                return None;
+            }
+            prepared
+                .source
+                .reference
+                .strip_prefix("refs/tags/")
+                .map(|tag| tag.strip_prefix('v').unwrap_or(tag))
+                .filter(|version| crate::dependencies::valid_version(version))
+                .map(String::from)
+        })
+        .unwrap_or_else(|| {
+            let mut version = format!("0~git{timestamp}");
+            for source in prepared.git_sources.values() {
+                write!(version, ".{}", source.timestamp).unwrap();
+            }
+            write!(version, ".{}", &commit[..12]).unwrap();
+            for source in prepared.git_sources.values() {
+                write!(version, ".{}", &source.commit[..12]).unwrap();
+            }
+            version
+        })
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GeneratedPackaging {
     pub directory: PathBuf,
@@ -150,32 +199,7 @@ fn generate_inner(
         )
         .into_owned());
     }
-    let upstream = recipe
-        .fixed_pkgver()
-        .map(String::from)
-        .or_else(|| {
-            if !prepared.git_sources.is_empty() {
-                return None;
-            }
-            prepared
-                .source
-                .reference
-                .strip_prefix("refs/tags/")
-                .map(|tag| tag.strip_prefix('v').unwrap_or(tag))
-                .filter(|version| crate::dependencies::valid_version(version))
-                .map(String::from)
-        })
-        .unwrap_or_else(|| {
-            let mut version = format!("0~git{timestamp}");
-            for source in prepared.git_sources.values() {
-                write!(version, ".{}", source.timestamp).unwrap();
-            }
-            write!(version, ".{}", &commit[..12]).unwrap();
-            for source in prepared.git_sources.values() {
-                write!(version, ".{}", &source.commit[..12]).unwrap();
-            }
-            version
-        });
+    let upstream = upstream_version(prepared, timestamp);
     let version = recipe.generated_version(&upstream);
     let base = recipe.pkgname.as_str();
     let maintainer = recipe

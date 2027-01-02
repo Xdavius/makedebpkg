@@ -201,6 +201,7 @@ pub(crate) struct Resolver {
     versions: BTreeMap<String, String>,
     checksums: BTreeMap<String, String>,
     last_repology_request: Option<std::time::Instant>,
+    rust_manifests: BTreeMap<String, RustManifest>,
 }
 
 impl Resolver {
@@ -226,7 +227,27 @@ impl Resolver {
         let deferred_version = (recipe.kind.as_deref() == Some("deb")
             || recipe.version_from_download())
             && recipe.pkgver.as_deref() == Some("latest");
-        if recipe.pkgver.as_deref() == Some("latest") && !recipe.version_from_download() {
+        if let Some(url) = recipe.rust_manifest.take() {
+            let manifest = match self.rust_manifests.entry(url.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let text = cached_value(
+                        cache,
+                        policy,
+                        &format!("rust-manifest:{url}"),
+                        |text| RustManifest::parse(text, &url).is_ok(),
+                        || {
+                            let text = String::from_utf8(fetch(&url)?)
+                                .map_err(|error| error.to_string())?;
+                            RustManifest::parse(&text, &url)?;
+                            Ok(text)
+                        },
+                    )?;
+                    entry.insert(RustManifest::parse(&text, &url)?)
+                }
+            };
+            manifest.apply(recipe, &url)?;
+        } else if recipe.pkgver.as_deref() == Some("latest") && !recipe.version_from_download() {
             let project = repology_project(recipe)?.to_owned();
             let version = if let Some(version) = self.versions.get(&project) {
                 version.clone()
@@ -323,6 +344,109 @@ impl Resolver {
                 value
             };
             *checksum = Some(value);
+        }
+        Ok(())
+    }
+}
+
+struct RustManifest {
+    version: String,
+    artifacts: BTreeMap<String, Option<(String, String)>>,
+}
+
+impl RustManifest {
+    fn parse(text: &str, url: &str) -> Result<Self, String> {
+        let invalid = || t!("artifact.rust_manifest", url = url).into_owned();
+        let manifest: toml::Table = toml::from_str(text).map_err(|_| invalid())?;
+        if manifest
+            .get("manifest-version")
+            .and_then(toml::Value::as_str)
+            != Some("2")
+        {
+            return Err(invalid());
+        }
+        let packages = manifest
+            .get("pkg")
+            .and_then(toml::Value::as_table)
+            .ok_or_else(invalid)?;
+        let version = packages
+            .get("rust")
+            .and_then(|rust| rust.get("version"))
+            .and_then(toml::Value::as_str)
+            .and_then(|value| value.split_whitespace().next())
+            .filter(|value| valid_version(value))
+            .ok_or_else(invalid)?
+            .to_owned();
+        let mut artifacts = BTreeMap::new();
+        for package in packages.values() {
+            let Some(targets) = package.get("target").and_then(toml::Value::as_table) else {
+                continue;
+            };
+            for entry in targets.values().filter(|target| {
+                target.get("available").and_then(toml::Value::as_bool) == Some(true)
+            }) {
+                for (location, checksum) in [("xz_url", "xz_hash"), ("url", "hash")] {
+                    let Some(source) = entry
+                        .get(location)
+                        .and_then(toml::Value::as_str)
+                        .filter(|source| crate::recipe_lock::valid_source(source))
+                    else {
+                        continue;
+                    };
+                    let Some(sha256) = entry
+                        .get(checksum)
+                        .and_then(toml::Value::as_str)
+                        .filter(|sha256| digest(sha256))
+                    else {
+                        continue;
+                    };
+                    let name = crate::backends::artifact::filename(source)?;
+                    let artifact = Some((source.to_owned(), sha256.to_owned()));
+                    let previous = artifacts
+                        .entry(name.to_owned())
+                        .or_insert_with(|| artifact.clone());
+                    if *previous != artifact {
+                        *previous = None;
+                    }
+                }
+            }
+        }
+        Ok(Self { version, artifacts })
+    }
+
+    fn apply(&self, recipe: &mut Recipe, url: &str) -> Result<(), String> {
+        recipe.pkgver = Some(self.version.clone());
+        let resolve = |source: &mut String, checksum: &mut Option<String>| -> Result<(), String> {
+            let declared = version_template(source, &self.version)?;
+            let filename = crate::backends::artifact::filename(&declared)?;
+            let (resolved, sha256) = self
+                .artifacts
+                .get(filename)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| {
+                    t!(
+                        "artifact.rust_manifest_input",
+                        url = url,
+                        filename = filename
+                    )
+                    .into_owned()
+                })?;
+            if checksum
+                .as_deref()
+                .is_some_and(|fixed| digest(fixed) && !fixed.eq_ignore_ascii_case(sha256))
+            {
+                return Err(t!("lock.field", field = "sha256").into_owned());
+            }
+            *source = resolved.clone();
+            *checksum = Some(sha256.clone());
+            Ok(())
+        };
+        if recipe.sources.is_empty() {
+            resolve(&mut recipe.source, &mut recipe.sha256)?;
+        } else {
+            for source in recipe.sources.values_mut() {
+                resolve(&mut source.source, &mut source.sha256)?;
+            }
         }
         Ok(())
     }
